@@ -83,3 +83,6 @@ printf 'export VIRTAX_API=%s\nexport VIRTAX_API_KEY=%s\nexport PATH="$HOME/.loca
 # shellcheck disable=SC1091
 . ./cluster.env
 vx node list
+# A disk comes from a public address, or from a registry the cluster keeps a credential for. This one asks for none, so
+# any does.
+openssl rand -hex 16 | vx registry-credential create "$address:5000" --username sandbar --password-stdin

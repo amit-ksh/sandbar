@@ -45,7 +45,9 @@ make_template() {
   shift
   docker build -q -f "$here/templates/$template.Dockerfile" -t "$image" "$here/templates" >/dev/null
   docker push -q "$image" >/dev/null
-  echo "template $template: $(time "$bin/sandbard" template "$template" "$SANDBAR_REGISTRY/templates/$template:1" "$@")"
+  local id began=$EPOCHREALTIME
+  id=$("$bin/sandbard" template "$template" "$SANDBAR_REGISTRY/templates/$template:1" "$@")
+  echo "template $template: $id in $(((${EPOCHREALTIME/./} - ${began/./}) / 1000)) ms"
 }
 make_template base --memory-mb 512
 make_template httpbin --memory-mb 256 --ready-port 8080 -- /bin/go-httpbin -port 8080
