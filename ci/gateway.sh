@@ -30,6 +30,7 @@ export SANDBAR_LISTEN_TLS=127.0.0.1:443
 export SANDBAR_CERTIFICATE=$work/tls.pem
 export SANDBAR_KEY=$work/tls.key
 ENV
+# shellcheck disable=SC1091
 . ./gateway.env
 cat >client.env <<ENV
 export E2B_DOMAIN=$SANDBAR_DOMAIN

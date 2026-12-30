@@ -82,6 +82,7 @@ curl -fsSL --retry 3 "$releases/install-vx.sh" | VIRTAX_VERSION=$VIRTAX_VERSION 
 
 umask 077
 key=$(cat .virtax-state/api-key)
+# shellcheck disable=SC2016
 printf 'export VIRTAX_API=%s\nexport VIRTAX_API_KEY=%s\nexport PATH="$HOME/.local/bin:$PATH"\nexport SANDBAR_REGISTRY=%s\n' \
   "$address" "$key" "$address:5000" >cluster.env
 # shellcheck disable=SC1091
