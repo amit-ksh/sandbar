@@ -238,7 +238,11 @@ impl Sandboxes {
         loop {
             match self.take_over(self.cluster.vms().await?).await {
                 0 => return Ok(all),
-                more => all += more,
+                late if all > 0 => {
+                    tracing::info!(late, "sandboxes came since the look before");
+                    all += late;
+                }
+                first => all = first,
             }
         }
     }

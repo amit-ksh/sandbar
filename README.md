@@ -1,26 +1,99 @@
 # sandbar
 
+[![ci](https://github.com/amit-ksh/sandbar/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/amit-ksh/sandbar/actions/workflows/ci.yml)
+
 E2B's sandbox API on your own [virtax](https://virtax.dev) cluster. Code written for E2B's cloud runs unchanged: set
 `E2B_DOMAIN` and `E2B_API_KEY`, and `Sandbox.create()` starts a microVM on your servers.
 
+```python
+from e2b import Sandbox                       # E2B's own SDK, as it is on PyPI
+
+sandbox = Sandbox.create("base")              # a microVM, from a snapshot in which everything runs already
+sandbox.commands.run("python3 server.py", background=True)
+forks = sandbox.fork(count=3)                 # three more, each with the server running and its memory as it was
+sandbox.pause()                               # its memory goes to disk, and the server has room for others
+sandbox.connect()                             # and it goes on where it was
+```
+
+[`examples/tour.py`](examples/tour.py) does that and more, and CI runs it on every push. This is what it printed there:
+
+```
+A server is forked while it runs
+  create a sandbox                                 233 ms
+  the source says        {'secret': '6497cd41', 'count': 2, 'pid': 82}
+  fork it into 3                                   489 ms
+  fork 1 says            {'secret': '6497cd41', 'count': 3, 'pid': 82}
+  fork 2 says            {'secret': '6497cd41', 'count': 4, 'pid': 82}
+  fork 3 says            {'secret': '6497cd41', 'count': 5, 'pid': 82}
+  pause the source                                 159 ms
+  wake it                                          155 ms
+  the source, awake      {'secret': '6497cd41', 'count': 3, 'pid': 82}
+
+A template is built twice
+  from nothing                                   14333 ms
+  again                                            609 ms
+ _______________________
+< a layer is a snapshot >
+ -----------------------
+        \   ^__^
+         \  (oo)\_______
+            (__)\       )\/\
+                ||----w |
+                ||     ||
+
+A sandbox that may reach example.com, and nothing else
+  example.com          200
+  www.wikipedia.org    curl: (35) TLS connect error: error:0A000419:SSL routines::tlsv1 alert access denied
+  1.1.1.1              curl: (35) TLS connect error: error:0A000419:SSL routines::tlsv1 alert access denied
+```
+
+## Does it work?
+
 Made for the virtax hackathon, in December 2026. On every push, [CI](.github/workflows/ci.yml) installs virtax on
-servers of its own and runs **E2B's own SDK tests, unchanged**, against sandbar on it: **403 of 405 pass**. The two that
-do not are one feature, in the sync and the async SDK: headers put into a sandbox's outgoing HTTPS requests. The 223
-tests that also pass without any server are left out of the count, as they say nothing of this one. The tests are those
-of the sandbox, the API, the templates; not those of volumes and secrets, which sandbar does not have.
+servers of its own and runs **the tests of E2B's own SDKs, unchanged**, against sandbar on it.
 
-How long a call takes, as E2B's released SDK sees it. These are the medians of five runs of `ci/smoke.py`, each on a
-cluster of its own, on GitHub's free runners. Those are virtual machines, so every sandbox is one inside another.
+| E2B's tests | pass | fail |
+| - | -: | -: |
+| Python SDK, sync and async | 403 | 2 |
+| JavaScript SDK | 201 | 1 |
 
-| | ms |
-| - | -: |
-| `Sandbox.create()` | 177 to 234 |
-| the first command | 78 to 117 |
-| the next one | 15 to 54 |
-| `pause()`, with its memory | 182 to 574 |
-| `connect()`, which wakes it | 150 to 230 |
-| `fork(count=4)` | 600 to 1103 |
-| `kill()` | 112 to 137 |
+The three that fail are one feature: headers put into a sandbox's outgoing HTTPS requests. The 774 tests that also pass
+without any server are left out of the count, as they say nothing of this one. So are 36 that E2B skips itself. The
+tests are those of the sandbox, the API and the templates; not those of volumes and secrets, which sandbar does not
+have.
+
+**What if the gateway is killed?** [`ci/crash.py`](ci/crash.py) does that with `kill -9`, 17 times on every push, and
+then uses the sandboxes through the same objects as before:
+
+- *While it rests.* Those that ran go on, with their commands and their tokens. Those that slept wake with their memory.
+  One whose time came while there was no gateway is gone, or asleep if it was to sleep. The next gateway answers after
+  0.1 s.
+- *While it makes 8 at once.* Each caller sends its request again with the same `Idempotency-Key`. In the end there are
+  8 sandboxes, and virtax itself, asked past the gateway, has 8 machines. The next gateway waits for those that are
+  being made, and answers after 0.2 to 1.7 s.
+- *In the middle of a pause or a wake.* The sandbox is one or the other, and its memory is whole.
+
+**How long does a call take?** As E2B's released SDK sees it, on GitHub's free runners. Those are virtual machines with
+4 CPUs, so every sandbox is one inside another. "One" is one call at a time: the lowest and the highest median of nine
+runs of [`ci/smoke.py`](ci/smoke.py), each on a cluster of its own. "20 at once" is two runs of
+[`ci/many.py`](ci/many.py): the time until the last of the 20 is done.
+
+| ms | one | 20 at once |
+| - | -: | -: |
+| `Sandbox.create()` | 174 to 235 | 2353 to 3045 |
+| the first command | 79 to 113 | 685 to 1018 |
+| the next one | 13 to 59 | 104 to 189 |
+| `pause()`, with its memory | 173 to 2727 | 4704 to 5142 |
+| `connect()`, which wakes it | 156 to 193 | 2306 to 2770 |
+| `kill()` | 101 to 129 | 510 to 652 |
+| `fork(count=4)` | 575 to 1172 | |
+| `fork(count=20)` | 2667 to 3861 | |
+
+The slow `pause()` is of one of the nine servers, on which one fork took 12 s as well; both write memory to its disk. On
+the other eight the median was at most 606 ms.
+
+A server with 16 GB is full with 30 sandboxes of 512 MB. The next one is refused with E2B's own
+`ServiceBusyException`, the 30 go on, and there is room again as soon as some are killed.
 
 ## How it works
 
@@ -45,6 +118,11 @@ cluster of its own, on GitHub's free runners. Those are virtual machines, so eve
 **There is no database.** All that sandbar knows of a sandbox is in its machine's labels, which the cluster agrees on
 together with the machine. A gateway that is killed and started again lists machines and has every sandbox, deadline
 and piece of metadata back. Tokens are an HMAC of the sandbox's id, so they are not stored anywhere either.
+
+One look is not enough, though. What the killed gateway had asked for, the cluster may agree on a moment *after* its
+successor has looked. The caller sends the request again, a second machine is made, and the first would run on with
+nobody knowing. So the gateway looks again until nothing is new before it serves anybody, and a few times soon after. A
+machine that comes late is taken over, or removed when its sandbox has one by then or was killed.
 
 **A fork has its own token.** A fork wakes with its source's memory, and in it envd still holds the source's token.
 envd takes another one only when the VM's metadata service vouches for it by its hash. Firecracker has such a service
@@ -81,9 +159,11 @@ same request finds the sandbox it made before, also through a gateway that has r
 
 ## What it does not do
 
-Refused with a 400 that says so, rather than left out in silence: header rules and egress proxies, volumes, a size other than the template's, and AWS's and Google's own sign-ins to a registry (a user name and
-a password do). One gateway serves a cluster at a time. A gateway that restarts in the middle of a template build loses
-the build and keeps its layers.
+Refused with a 400 that says so, rather than left out in silence: header rules and egress proxies, volumes, a size other
+than the template's, and AWS's and Google's own sign-ins to a registry (a user name and a password do).
+
+One gateway serves a cluster at a time. A gateway that restarts in the middle of a template build loses the build and
+keeps its layers.
 
 ## Run it
 
@@ -98,9 +178,9 @@ ci/cluster.sh bin                    # virtax on this host, with sandbar's two s
 ci/gateway.sh bin                    # the gateway, and the templates base and httpbin
 ci/smoke.sh                          # E2B's released SDK, and how long each step takes
 ci/smoke.sh examples/tour.py         # a server forked while it runs, a build from cache, a sandbox for one domain
+ci/smoke.sh ci/crash.py              # the gateway is killed, again and again
+ci/smoke.sh ci/many.py               # 20 at once, and then as many as there is room for
 ```
-
-[`examples/tour.py`](examples/tour.py) is the place to start. It is plain E2B code.
 
 ## Tests
 
@@ -110,15 +190,15 @@ memory whose stand-in for envd guards its token as envd does.
 `ci/turns.sh PATH_OF_sandbar-guest` tries the turning of connections against the kernel it runs on, in network
 namespaces of its own.
 
-`ci/e2b-tests.sh NAME PATHS` runs E2B's own SDK tests, unchanged, against a real cluster. Those that passed are in
-[`ci/passing.txt`](ci/passing.txt), and CI fails when one of them does not any more.
+`ci/e2b-tests.sh SDK NAME PATHS` runs the tests of one of E2B's own SDKs, unchanged, against a real cluster. Those that
+passed are in [`ci/passing.txt`](ci/passing.txt), and CI fails when one of them does not any more.
 
 ## What was made during the hackathon
 
 Everything in this repository: the gateway, the template builder, the guest service, the host service with its metadata
 and its way out by name, and the CI that puts virtax on a fresh server and runs E2B's tests on it.
 
-What was there before and is used as it is: virtax and its Rust SDK, E2B's envd, and E2B's SDK with its tests.
+What was there before and is used as it is: virtax and its Rust SDK, E2B's envd, and E2B's SDKs with their tests.
 
 ## License
 

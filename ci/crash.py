@@ -8,7 +8,6 @@ one is left over that the gateway does not know of, it cannot say itself, so vir
 """
 
 import asyncio
-import json
 import os
 import pathlib
 import re
