@@ -31,6 +31,7 @@ export SANDBAR_LISTEN_TLS=127.0.0.1:443
 export SANDBAR_CERTIFICATE=$work/tls.pem
 export SANDBAR_KEY=$work/tls.key
 export SANDBAR_FILES=$work/files
+export SANDBAR_BIN=$bin/sandbard
 ENV
 # shellcheck disable=SC1091
 . ./gateway.env
@@ -55,12 +56,6 @@ make_template base --memory-mb 512
 make_template httpbin --memory-mb 256 --ready-port 8080 -- /bin/go-httpbin -port 8080
 
 sudo setcap cap_net_bind_service=+ep "$bin/sandbard"
-nohup "$bin/sandbard" serve >gateway.log 2>&1 &
-echo $! >gateway.pid
 [ -z "${GITHUB_ACTIONS:-}" ] || echo "::add-mask::$SANDBAR_API_KEY"
-for _ in $(seq 100); do
-  curl -fsS -o /dev/null --cacert ca.pem "https://api.$domain/health" 2>/dev/null && exit 0
-  sleep 0.1
-done
-cat gateway.log
-exit 1
+rm -f gateway.log
+"$here/serve.sh"

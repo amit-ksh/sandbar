@@ -1,6 +1,6 @@
 """Adds up JUnit files into one table, and holds it against the tests that are known to pass.
 
-What also passes in nowhere.xml, which is of a run against no server, is left out: it says nothing of this one.
+What also passes in a nowhere*.xml, which is of a run against no server, is left out: it says nothing of this one.
 
     python ci/score.py RESULTS_DIR [--expect ci/passing.txt] [--write ci/passing.txt]
 """
@@ -21,6 +21,15 @@ def outcome(case):
     return "passed", []
 
 
+def place(name):
+    """The SDK a test is of, and the area of it. Python's tests are of modules, and JavaScript's of files."""
+    of = name.split("::")[0]
+    if "/" in of:
+        return "JavaScript", " ".join(of.split("/")[1:-1])
+    parts = of.split(".")
+    return "Python", " ".join(parts[1:4] if len(parts) > 2 else parts[-1:])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("results", type=pathlib.Path)
@@ -30,24 +39,31 @@ def main():
 
     tests, nowhere = {}, {}
     for file in sorted(asked.results.rglob("*.xml")):
-        into = nowhere if file.name == "nowhere.xml" else tests
+        into = nowhere if file.name.startswith("nowhere") else tests
         for case in ElementTree.parse(file).iter("testcase"):
-            into[f"{case.get('classname')}::{case.get('name')}"] = outcome(case)
+            name = " ".join(f"{case.get('classname')}::{case.get('name')}".split())
+            # Of two with one name, the worse one tells.
+            if into.get(name, ("passed",))[0] == "passed":
+                into[name] = outcome(case)
     alone = {name for name, (state, _) in nowhere.items() if state == "passed"} & set(tests)
     tests = {name: how for name, how in tests.items() if name not in alone}
     if not tests:
         sys.exit("no results: the tests did not run")
 
-    areas = collections.defaultdict(collections.Counter)
+    sdks = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
     for name, (state, _) in tests.items():
-        parts = name.split("::")[0].split(".")
-        areas[".".join(parts[1:4]) if len(parts) > 2 else parts[-1]][state] += 1
+        sdk, area = place(name)
+        sdks[sdk][area][state] += 1
+
+    def row(what, count, mark=""):
+        told = (what, count["passed"], count["failed"], count["skipped"])
+        print("| " + " | ".join(f"{mark}{one}{mark}" for one in told) + " |")
+
     print("| E2B's tests | passed | failed | skipped |\n| - | -: | -: | -: |")
-    total = collections.Counter()
-    for area, count in sorted(areas.items()):
-        total += count
-        print(f"| {area} | {count['passed']} | {count['failed']} | {count['skipped']} |")
-    print(f"| **all** | **{total['passed']}** | **{total['failed']}** | **{total['skipped']}** |")
+    for sdk, areas in sorted(sdks.items()):
+        for area, count in sorted(areas.items()):
+            row(f"{sdk}: {area}", count)
+        row(f"{sdk}, all", sum(areas.values(), collections.Counter()), "**")
 
     if alone:
         print(f"\n{len(alone)} more pass without any server, and are not counted.")

@@ -67,18 +67,39 @@ jobs:
       matrix:
         include:
           - part: life
+            sdk: python
             paths: tests/sync/api_sync tests/async/api_async tests/sync/sandbox_sync/test_*.py
           - part: life-async
+            sdk: python
             paths: tests/async/sandbox_async/test_*.py
           - part: commands
+            sdk: python
             paths: tests/sync/sandbox_sync/commands tests/sync/sandbox_sync/pty tests/async/sandbox_async/commands tests/async/sandbox_async/pty
           - part: files
+            sdk: python
             paths: tests/sync/sandbox_sync/files tests/async/sandbox_async/files
           - part: templates
+            sdk: python
             paths: tests/sync/template_sync tests/async/template_async
+            script: examples/tour.py
+          - part: js
+            sdk: js
+            paths: tests/api/ tests/sandbox/
+          - part: js-templates
+            sdk: js
+            paths: tests/template/
+          - part: crash
+            script: ci/crash.py
+          - part: many
+            script: ci/many.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.sdk == 'js'
+        with:
+          node-version: "22.23.4"
+          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bin
@@ -88,16 +109,17 @@ jobs:
       - run: ci/gateway.sh bin
       - name: Smoke
         run: ci/smoke.sh
-      - name: Tour
-        if: matrix.part == 'templates'
-        run: ci/smoke.sh examples/tour.py
+      - name: ${{ matrix.script || 'No script' }}
+        if: matrix.script
+        run: ci/smoke.sh ${{ matrix.script }}
       - name: E2B's tests
-        run: ci/e2b-tests.sh ${{ matrix.part }} ${{ matrix.paths }}
+        if: matrix.sdk
+        run: ci/e2b-tests.sh ${{ matrix.sdk }} ${{ matrix.part }} ${{ matrix.paths }}
       - name: What there is to know
         if: always()
         run: ci/report.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && matrix.sdk
         with:
           name: results-${{ matrix.part }}
           path: results
@@ -107,15 +129,28 @@ jobs:
   nowhere:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: python
+            paths: >-
+              tests/sync/api_sync tests/async/api_async tests/sync/sandbox_sync tests/async/sandbox_async
+              tests/sync/template_sync tests/async/template_async
+          - sdk: js
+            paths: tests/api/ tests/sandbox/ tests/template/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: >
-          WORKERS=16 ci/e2b-tests.sh nowhere tests/sync/api_sync tests/async/api_async tests/sync/sandbox_sync
-          tests/async/sandbox_async tests/sync/template_sync tests/async/template_async
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.sdk == 'js'
+        with:
+          node-version: "22.23.4"
+          package-manager-cache: false
+      - run: WORKERS=16 ci/e2b-tests.sh ${{ matrix.sdk }} nowhere-${{ matrix.sdk }} ${{ matrix.paths }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: results-nowhere
+          name: results-nowhere-${{ matrix.sdk }}
           path: results
 
   score:
