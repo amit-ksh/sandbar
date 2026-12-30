@@ -5,6 +5,13 @@
 E2B's sandbox API on your own [virtax](https://virtax.dev) cluster. Code written for E2B's cloud runs unchanged: set
 `E2B_DOMAIN` and `E2B_API_KEY`, and `Sandbox.create()` starts a microVM on your servers.
 
+[![The video: E2B's API, self-hosted](docs/video.jpg)](https://youtu.be/exjNqWqraa8)
+
+**[The video](https://youtu.be/exjNqWqraa8)** (2:50) says what it is for, shows it run, and explains two things that were
+hard: forks that hold a copy of their source's token, and a gateway that is killed in the middle of its work. What is
+typed in it was typed by a script, in one take on a GitHub runner, and is not sped up. `serve`, `ask`, `make` and `curl`
+are small helpers of that script; the rest is E2B's SDK.
+
 ```python
 from e2b import Sandbox                       # E2B's own SDK, as it is on PyPI
 
@@ -75,19 +82,19 @@ then uses the sandboxes through the same objects as before:
 - *In the middle of a kill.* The sandbox is gone, or runs as if it had not been asked for. It is never half of each.
 
 **How long does a call take?** As E2B's released SDK sees it, on GitHub's free runners. Those are virtual machines with
-4 CPUs, so every sandbox is one inside another. "One" is one call at a time: the lowest and the highest median of eleven
-runs of [`ci/smoke.py`](ci/smoke.py), each on a cluster of its own. "20 at once" is five runs of
+4 CPUs, so every sandbox is one inside another. "One" is one call at a time: the lowest and the highest median of 22
+runs of [`ci/smoke.py`](ci/smoke.py), each on a cluster of its own. "20 at once" is six runs of
 [`ci/many.py`](ci/many.py): the time until the last of the 20 is done.
 
 | ms | one | 20 at once |
 | - | -: | -: |
-| `Sandbox.create()` | 174 to 260 | 2353 to 3163 |
-| the first command | 85 to 116 | 685 to 1018 |
-| the next one | 13 to 58 | 104 to 200 |
-| `pause()`, with its memory | 215 to 793 | 4396 to 5498 |
-| `connect()`, which wakes it | 152 to 207 | 2306 to 2770 |
-| `kill()` | 109 to 140 | 503 to 652 |
-| `fork(count=4)` | 802 to 1013 | |
+| `Sandbox.create()` | 173 to 260 | 2353 to 3419 |
+| the first command | 76 to 119 | 685 to 1018 |
+| the next one | 13 to 59 | 104 to 200 |
+| `pause()`, with its memory | 168 to 793 | 2594 to 5498 |
+| `connect()`, which wakes it | 148 to 225 | 2306 to 2981 |
+| `kill()` | 109 to 140 | 503 to 675 |
+| `fork(count=4)` | 563 to 1022 | |
 | `fork(count=20)` | 2667 to 7248 | |
 
 Whatever writes memory to the disk varies most from server to server. In an earlier run there was one on which the median
