@@ -62,35 +62,36 @@ without any server are left out of the count, as they say nothing of this one. S
 tests are those of the sandbox, the API and the templates; not those of volumes and secrets, which sandbar does not
 have.
 
-**What if the gateway is killed?** [`ci/crash.py`](ci/crash.py) does that with `kill -9`, 22 times on every push, and
+**What if the gateway is killed?** [`ci/crash.py`](ci/crash.py) does that with `kill -9`, 32 times on every push, and
 then uses the sandboxes through the same objects as before:
 
 - *While it rests.* Those that ran go on, with their commands and their tokens. Those that slept wake with their memory.
   One whose time came while there was no gateway is gone, or asleep if it was to sleep. The next gateway answers after
-  0.1 s.
+  0.3 s.
 - *While it makes 8 at once.* Each caller sends its request again with the same `Idempotency-Key`. In the end there are
-  8 sandboxes, and virtax itself, asked past the gateway, has 8 machines. The next gateway waits for those that are
-  being made, and answers after 0.2 to 1.7 s.
-- *In the middle of a pause or a wake.* The sandbox is one or the other, and its memory is whole.
+  8 sandboxes, and virtax itself, asked past the gateway, has 8 machines.
+- *In the middle of a pause, a wake or a boot.* The next `connect()` works at the first try, and the sandbox has its
+  memory, or its files and variables.
+- *In the middle of a kill.* The sandbox is gone, or runs as if it had not been asked for. It is never half of each.
 
 **How long does a call take?** As E2B's released SDK sees it, on GitHub's free runners. Those are virtual machines with
-4 CPUs, so every sandbox is one inside another. "One" is one call at a time: the lowest and the highest median of nine
-runs of [`ci/smoke.py`](ci/smoke.py), each on a cluster of its own. "20 at once" is three runs of
+4 CPUs, so every sandbox is one inside another. "One" is one call at a time: the lowest and the highest median of eleven
+runs of [`ci/smoke.py`](ci/smoke.py), each on a cluster of its own. "20 at once" is five runs of
 [`ci/many.py`](ci/many.py): the time until the last of the 20 is done.
 
 | ms | one | 20 at once |
 | - | -: | -: |
-| `Sandbox.create()` | 174 to 235 | 2353 to 3045 |
-| the first command | 79 to 113 | 685 to 1018 |
-| the next one | 13 to 59 | 104 to 200 |
-| `pause()`, with its memory | 173 to 2727 | 4704 to 5142 |
-| `connect()`, which wakes it | 156 to 193 | 2306 to 2770 |
-| `kill()` | 101 to 129 | 503 to 652 |
-| `fork(count=4)` | 575 to 1172 | |
+| `Sandbox.create()` | 174 to 260 | 2353 to 3163 |
+| the first command | 85 to 116 | 685 to 1018 |
+| the next one | 13 to 58 | 104 to 200 |
+| `pause()`, with its memory | 215 to 793 | 4396 to 5498 |
+| `connect()`, which wakes it | 152 to 207 | 2306 to 2770 |
+| `kill()` | 109 to 140 | 503 to 652 |
+| `fork(count=4)` | 802 to 1013 | |
 | `fork(count=20)` | 2667 to 7248 | |
 
-The slow `pause()` is of one of the nine servers, on which one fork took 12 s as well; both write memory to its disk. On
-the other eight the median was at most 606 ms.
+Whatever writes memory to the disk varies most from server to server. In an earlier run there was one on which the median
+of `pause()` was 2.7 s and one fork took 12 s.
 
 A server with 16 GB is full with 30 sandboxes of 512 MB. The next one is refused with E2B's own
 `ServiceBusyException`, the 30 go on, and there is room again as soon as some are killed.
@@ -120,9 +121,13 @@ together with the machine. A gateway that is killed and started again lists mach
 and piece of metadata back. Tokens are an HMAC of the sandbox's id, so they are not stored anywhere either.
 
 One look is not enough, though. What the killed gateway had asked for, the cluster may agree on a moment *after* its
-successor has looked. The caller sends the request again, a second machine is made, and the first would run on with
-nobody knowing. So the gateway looks again until nothing is new before it serves anybody, and a few times soon after. A
-machine that comes late is taken over, or removed when its sandbox has one by then or was killed.
+successor has looked. `ci/crash.py` found machines that ran on with nobody knowing, and a sandbox that was said to run
+and had just been put to sleep. So the next gateway
+
+- serves nobody until nothing has changed for a quarter of a second, and looks again a few times soon after;
+- takes a machine over that comes late, or removes it when its sandbox has one by then or was killed;
+- asks the cluster for the machine's record before each change to it, and waits for one that is on its way to sleep;
+- finds that a sandbox is to go, as that is written on the machine before it is stopped, and sees to it.
 
 **A fork has its own token.** A fork wakes with its source's memory, and in it envd still holds the source's token.
 envd takes another one only when the VM's metadata service vouches for it by its hash. Firecracker has such a service

@@ -39,6 +39,8 @@ const FORKS_AT_ONCE: usize = 8;
 const TAKEN_AT_ONCE: usize = 32;
 /// How long nothing may have changed before a gateway that starts takes what it sees for all there is.
 const SETTLED: Duration = Duration::from_millis(250);
+/// Nor does it wait forever, on a cluster that others keep changing.
+const MOST_LOOKS: u32 = 40;
 /// Far longer than the cluster takes to agree on anything.
 const LATE: Duration = Duration::from_secs(600);
 /// When a sandbox ends that is being removed.
@@ -243,14 +245,15 @@ impl Sandboxes {
     pub async fn recover(self: &Arc<Self>) -> Result<usize, Fault> {
         let mut looked = Instant::now();
         self.take_over(self.cluster.vms().await?).await;
-        loop {
+        for _ in 0..MOST_LOOKS {
             tokio::time::sleep(SETTLED.saturating_sub(looked.elapsed())).await;
             looked = Instant::now();
             match self.reconcile().await? {
-                0 => return Ok(self.all().len()),
+                0 => break,
                 late => tracing::info!(late, "what the gateway before had asked for came since the last look"),
             }
         }
+        Ok(self.all().len())
     }
 
     /// Takes over those machines of a list that are new here or removes them, and answers how many those were.
@@ -327,29 +330,40 @@ impl Sandboxes {
         }
     }
 
-    /// Sees how a sandbox's machine is now, and whether that is news. Not only this gateway changes it: there are those
-    /// who run the cluster, and what a gateway that was killed had asked for. Its turn is held.
+    /// Sees what the cluster has of a sandbox now, and whether that is news. Not only this gateway changes it: there are
+    /// those who run the cluster, and what a gateway that was killed had asked for. Its turn is held.
     async fn look(&self, entry: &Entry, sandbox: &mut Sandbox) -> Result<bool, Fault> {
-        let id = &sandbox.record.id;
-        let phase = match self.cluster.vm(&sandbox.vm.id).await {
-            Ok(vm) => vm.phase,
-            Err(Fault::Missing(_)) => {
-                entry.set(None);
-                self.drop_entry(id);
-                return Err(no_sandbox(id));
-            }
+        let id = sandbox.record.id.clone();
+        let gone = || {
+            entry.set(None);
+            self.has_ended(&id, &sandbox.vm.id);
+            self.drop_entry(&id);
+            no_sandbox(&id)
+        };
+        let vm = match self.cluster.vm(&sandbox.vm.id).await {
+            Ok(vm) => vm,
+            Err(Fault::Missing(_)) => return Err(gone()),
             Err(fault) => return Err(fault),
         };
-        if phase == sandbox.vm.phase {
+        let record = Record::read(&vm.labels).map_err(|error| Fault::Internal(error.to_string()))?;
+        if record.ends == OVER {
+            self.remove(&vm, &record).await?;
+            tracing::info!(%id, "a sandbox that was to go is removed");
+            return Err(gone());
+        }
+        let (phase, was) = (vm.phase, sandbox.vm.phase);
+        if phase == was && record == sandbox.record {
             return Ok(false);
         }
-        tracing::info!(%id, was = ?sandbox.vm.phase, is = ?phase, "a sandbox was changed by somebody else");
-        sandbox.vm.phase = phase;
+        tracing::info!(%id, ?was, is = ?phase, ends = record.ends, "a sandbox was changed by somebody else");
+        *sandbox = Sandbox { vm, record };
         if phase == Phase::Running {
-            if let Err(error) = self.introduce_again(&sandbox.vm.id, &sandbox.record).await {
+            if was != Phase::Running
+                && let Err(error) = self.introduce_again(&sandbox.vm.id, &sandbox.record).await
+            {
                 tracing::warn!(%id, %error, "a sandbox that somebody else woke does not answer");
             }
-            self.due.set(id, sandbox.record.ends);
+            self.due.set(&id, sandbox.record.ends);
         }
         entry.set(Some(sandbox.clone()));
         Ok(true)
@@ -361,14 +375,17 @@ impl Sandboxes {
         let before: Vec<Arc<Entry>> =
             self.known.read().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
         let vms = self.cluster.vms().await?;
-        let there: HashMap<&str, Phase> = vms.iter().map(|vm| (vm.id.as_str(), vm.phase)).collect();
+        let there: HashMap<&str, &Vm> = vms.iter().map(|vm| (vm.id.as_str(), vm)).collect();
         let mut news = 0;
         for entry in before {
             // One that is in the middle of a change is looked at the next time.
             let Ok(_turn) = entry.turn.try_lock() else { continue };
             let Some(mut sandbox) = entry.now() else { continue };
             // The list may be older than a change that has just ended, so only a machine asked again tells.
-            if there.get(sandbox.vm.id.as_str()) != Some(&sandbox.vm.phase) {
+            let same = there.get(sandbox.vm.id.as_str()).is_some_and(|vm| {
+                vm.phase == sandbox.vm.phase && Record::read(&vm.labels).is_ok_and(|record| record == sandbox.record)
+            });
+            if !same {
                 match self.look(&entry, &mut sandbox).await {
                     Ok(changed) => news += usize::from(changed),
                     Err(Fault::Missing(_)) => news += 1,
@@ -504,7 +521,8 @@ impl Sandboxes {
                 envd::greet(&*self.cluster, vm, greeting(record, &token, Some(&kept)), WARM).await?;
             }
         }
-        if names(record)?.is_some() {
+        // Also when it may reach nothing by name: that may be what was changed last.
+        if record.network != NetworkConfig::default() {
             self.turn(vm, record).await?;
         }
         Ok(())

@@ -88,9 +88,9 @@ async def listed(**metadata):
     return found
 
 
-async def on_the_cluster(what="machine", owner="sandbox"):
+async def on_the_cluster(what="machine", label="owner=sandbox"):
     """What virtax has, whatever the gateway says."""
-    listing = f'. "{WORK}/cluster.env" && vx {what} list --label sandbar.owner={owner}'
+    listing = f'. "{WORK}/cluster.env" && vx {what} list --label sandbar.{label}'
     asked = await asyncio.create_subprocess_exec("bash", "-c", listing, stdout=asyncio.subprocess.PIPE)
     told, _ = await asked.communicate()
     assert asked.returncode == 0
@@ -288,6 +288,8 @@ async def while_it_changes(what, after_ms):
     if what == "kill":
         # One that is half killed must not be there as one that is paused, as nothing would ever end that.
         assert state in ("gone", "running"), state
+        # Nor may it run on until the next gateway finds that it was to go.
+        assert state == "gone" or not await on_the_cluster(label="ends=0"), "it was to go, and nobody sees to it"
     else:
         # At the first try: whoever connects need not know that there was another gateway.
         await sandbox.connect(timeout=600, retries=0)
@@ -329,7 +331,7 @@ async def main():
     parts = {"resting": at_rest, "making": making, "changing": changing}
     for name in sys.argv[1:] or parts:
         await parts[name]()
-    disks, networks = await on_the_cluster("disk", "piece"), await on_the_cluster("network", "piece")
+    disks, networks = await on_the_cluster("disk", "owner=piece"), await on_the_cluster("network", "owner=piece")
     print(f"\nNo machine is left. {len(disks)} disks and {len(networks)} networks without one wait for the sweep.")
 
 

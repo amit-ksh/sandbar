@@ -226,7 +226,22 @@ async fn a_change_that_comes_late_is_seen_before_the_next_one() {
     cluster.suspend(&vm, true).await.unwrap();
     assert!(matches!(sandboxes.pause(&id, true).await, Err(Fault::Conflict(_))));
     assert_eq!(sandboxes.get(&id).unwrap().vm.phase, Phase::Asleep);
-    // Or to go.
+    // Or to have more time.
+    sandboxes.connect(&id, 60_000).await.unwrap();
+    let mut record = sandboxes.get(&id).unwrap().record;
+    record.ends += 60_000;
+    let labels = &cluster.machine_of(id.as_str()).unwrap().labels;
+    cluster.label(&vm, &record.labels(&labels[TOKEN_HASH]).unwrap()).await.unwrap();
+    assert_eq!(sandboxes.reconcile().await.unwrap(), 1);
+    assert_eq!(sandboxes.get(&id).unwrap().record, record);
+    assert_eq!(sandboxes.reconcile().await.unwrap(), 0);
+    // Or to go, and was killed before its machine was.
+    let other = sandboxes.create(new()).await.unwrap();
+    let over = Record { ends: 0, ..other.record.clone() }.labels(&other.vm.labels[TOKEN_HASH]).unwrap();
+    cluster.label(&other.vm.id, &over).await.unwrap();
+    assert_eq!(sandboxes.reconcile().await.unwrap(), 1);
+    assert!(matches!(sandboxes.get(&other.record.id), Err(Fault::Missing(_))));
+    assert_eq!(cluster.machines().len(), 1);
     cluster.lose(&vm);
     assert!(matches!(sandboxes.connect(&id, 60_000).await, Err(Fault::Missing(_))));
     assert!(sandboxes.all().is_empty());
