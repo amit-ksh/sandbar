@@ -19,6 +19,9 @@ if [ ! -d "$sdk" ]; then
   git -C "$sdk" checkout -q "$E2B_SDK_COMMIT" || exit 2
 fi
 cd "$sdk/packages/python-sdk" || exit 2
+# The paths may be patterns, which mean something only here.
+# shellcheck disable=SC2048,SC2086
+set -- $*
 uv sync -q --frozen --group dev || exit 2
 # shellcheck disable=SC1091
 . "$work/client.env"

@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::fake::{EVERYWHERE, Fake, HTTPS, LOOPBACK_ONLY};
-use super::{new, ready};
+use super::{builder, new, ready, until};
 
 const KEY: &str = "e2b_0000000000000000000000000000000000000000";
 const DOMAIN: &str = "sandbar.test";
@@ -42,7 +42,12 @@ impl Told {
 
 async fn served() -> Served {
     let (cluster, sandboxes) = ready().await;
-    let api = Api { sandboxes: Arc::clone(&sandboxes), domain: DOMAIN.to_owned(), key: KEY.to_owned() };
+    let api = Api {
+        sandboxes: Arc::clone(&sandboxes),
+        templates: builder(&cluster),
+        domain: DOMAIN.to_owned(),
+        key: KEY.to_owned(),
+    };
     let proxy = Arc::new(Proxy::new(Arc::clone(&sandboxes), DOMAIN.to_owned()).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
@@ -376,4 +381,103 @@ async fn envd_is_dialed_once_for_calls_that_follow_each_other() {
     served.sandboxes.pause(&id, true).await.unwrap();
     served.sandboxes.connect(&id, 60_000).await.unwrap();
     assert_eq!(served.visit(id.as_str(), 49_983, "/health").await.status, StatusCode::NO_CONTENT);
+}
+
+/// What E2B's SDK sends for `Template().from_image(..).copy(..).run_cmd(..)`, in its order.
+#[tokio::test]
+async fn a_template_is_built_as_the_sdk_asks() {
+    let served = served().await;
+    let asked =
+        served.api(Method::POST, "/v3/templates", json!({ "name": "mine:v1", "cpuCount": 1, "memoryMB": 1024 }));
+    let asked = asked.await;
+    assert_eq!(asked.status, StatusCode::ACCEPTED, "{}", asked.text);
+    let asked = asked.json();
+    assert_eq!(asked["tags"], json!(["v1"]));
+    let (template, build) = (asked["templateID"].as_str().unwrap(), asked["buildID"].as_str().unwrap());
+
+    let hash = "0123456789abcdef".repeat(4);
+    let link = served.api(Method::GET, &format!("/templates/{template}/files/{hash}"), Value::Null).await;
+    assert_eq!((link.status, &link.json()["present"]), (StatusCode::CREATED, &json!(false)));
+    let url = link.json()["url"].as_str().unwrap().to_owned();
+    let path = url.strip_prefix("http://api.sandbar.test").unwrap();
+    // It is sent without the key, so the address alone has to do, and no other will.
+    let send = async |path: &str| {
+        let request = Request::put(path).header("host", "api.sandbar.test").body(Body::from("an archive")).unwrap();
+        served.told(request).await.status
+    };
+    assert_eq!(send(&path.replace("0123", "1123")).await, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&path.replace("until=", "until=1")).await, StatusCode::BAD_REQUEST);
+    assert_eq!(send(path).await, StatusCode::OK);
+    let link = served.api(Method::GET, &format!("/templates/{template}/files/{hash}"), Value::Null).await;
+    assert_eq!(link.json()["present"], true);
+
+    let status = format!("/templates/{template}/builds/{build}/status");
+    assert_eq!(served.api(Method::GET, &status, Value::Null).await.json()["status"], "waiting");
+    let recipe = json!({
+        "fromImage": "ubuntu:22.04",
+        "steps": [
+            { "type": "COPY", "args": ["folder/*", "folder", "", "755"], "filesHash": hash, "force": false },
+            { "type": "RUN", "args": ["echo hello", ""] },
+        ],
+        "startCmd": "serve",
+        "readyCmd": "ready",
+        "force": true,
+    });
+    let start = format!("/v2/templates/{template}/builds/{build}");
+    assert_eq!(served.api(Method::POST, &start, recipe.clone()).await.status, StatusCode::ACCEPTED);
+    assert_eq!(served.api(Method::POST, &start, recipe).await.status, StatusCode::CONFLICT);
+    let mut done = Value::Null;
+    for _ in 0..400 {
+        done = served.api(Method::GET, &status, Value::Null).await.json();
+        if done["status"] != "building" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(done["status"], "ready", "{done}");
+    let entries = done["logEntries"].as_array().unwrap();
+    assert!(entries.iter().any(|entry| entry["message"] == "hello" && entry["step"] == "2"), "{done}");
+    let rest = served.api(Method::GET, &format!("{status}?logsOffset={}", entries.len() - 1), Value::Null).await;
+    assert_eq!(rest.json()["logEntries"], json!([entries.last().unwrap()]));
+
+    let made = served.made(json!({ "templateID": "mine:v1" })).await;
+    assert_eq!((&made["cpuCount"], &made["memoryMB"]), (&json!(1), &json!(1024)));
+    let envd = served.cluster.envd_of(id_of(&made));
+    assert_eq!(envd.disk["folder folder user:user 755"], b"an archive");
+    assert!(envd.serves);
+    let missing = served.api(Method::POST, "/v2/sandboxes", json!({ "templateID": "mine" })).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "nothing of it has the default tag");
+}
+
+#[tokio::test]
+async fn templates_are_listed_and_tagged() {
+    let served = served().await;
+    let list = served.api(Method::GET, "/v2/templates?limit=1", Value::Null).await;
+    let listed = &list.json()[0];
+    let (template, build) = (listed["templateID"].as_str().unwrap(), listed["buildID"].clone());
+    assert_eq!((&listed["names"], &listed["buildCount"]), (&json!(["base"]), &json!(1)));
+    for (alias, status) in [("base", 200), ("base:default", 200), ("base:v9", 404), ("none", 404)] {
+        let told = served.api(Method::GET, &format!("/templates/aliases/{alias}"), Value::Null).await;
+        assert_eq!(told.status.as_u16(), status, "{alias}");
+    }
+    let assign = |target: &str, tags: Value| {
+        let body = json!({ "target": target, "tags": tags });
+        served.api(Method::POST, "/templates/tags", body)
+    };
+    let told = assign("base:default", json!(["stable", "base:latest"])).await;
+    assert_eq!(told.status, StatusCode::CREATED);
+    assert_eq!(told.json(), json!({ "buildID": build, "tags": ["stable", "latest"] }));
+    for (target, tag) in [("base", ":x"), ("base", "base:"), ("base", "other:x"), ("base", "a b")] {
+        assert_eq!(assign(target, json!([tag])).await.status, StatusCode::BAD_REQUEST, "{tag}");
+    }
+    assert_eq!(assign("none", json!(["x"])).await.status, StatusCode::NOT_FOUND);
+    let removed = served.api(Method::DELETE, "/templates/tags", json!({ "name": "base", "tags": ["stable"] })).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    let tags = served.api(Method::GET, &format!("/templates/{template}/tags"), Value::Null).await.json();
+    let tags: Vec<&str> = tags.as_array().unwrap().iter().map(|tag| tag["tag"].as_str().unwrap()).collect();
+    assert_eq!(tags, ["default", "latest"]);
+    let detail = served.api(Method::GET, &format!("/templates/{template}"), Value::Null).await.json();
+    assert_eq!(detail["builds"][0]["buildID"], build);
+    assert_eq!(served.api(Method::DELETE, "/templates/base", Value::Null).await.status, StatusCode::NO_CONTENT);
+    until("it is gone", || served.cluster.points_of("template").is_empty()).await;
 }

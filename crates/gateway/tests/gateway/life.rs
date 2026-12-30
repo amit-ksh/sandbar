@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use sandbar_core::{Egress, NetworkConfig, OnTimeout, Record};
 use sandbar_gateway::clock;
-use sandbar_gateway::cluster::{Build, Fault, Phase};
+use sandbar_gateway::cluster::{Fault, Phase};
 use sandbar_gateway::sandboxes::{New, Once};
 
 use super::{gateway, new, ready, until};
@@ -92,7 +92,7 @@ async fn an_end_that_fails_is_tried_again() {
 #[tokio::test]
 async fn paused_with_its_memory_it_goes_on_and_without_it_boots_again() {
     let (cluster, sandboxes) = ready().await;
-    for (memory, phase, greeted) in [(true, Phase::Asleep, 3), (false, Phase::Off, 1)] {
+    for (memory, phase, greeted) in [(true, Phase::Asleep, 4), (false, Phase::Off, 1)] {
         let id = sandboxes.create(new()).await.unwrap().record.id;
         sandboxes.pause(&id, memory).await.unwrap();
         assert_eq!(sandboxes.get(&id).unwrap().vm.phase, phase);
@@ -102,7 +102,7 @@ async fn paused_with_its_memory_it_goes_on_and_without_it_boots_again() {
         assert_eq!(sandbox.vm.phase, Phase::Running);
         let envd = cluster.envd_of(id.as_str());
         assert_eq!(envd.token, Some(sandboxes.keyring().envd_token(&id)));
-        // Once when the template was built, once when it was made, and once when it woke.
+        // Twice when the template was built, once when it was made, and once when it woke.
         assert_eq!(envd.greeted, greeted);
     }
 }
@@ -244,17 +244,19 @@ async fn a_snapshot_starts_sandboxes_and_one_of_the_same_name_takes_its_place() 
 }
 
 #[tokio::test]
-async fn a_template_built_again_keeps_its_id_and_leaves_no_builder() {
+async fn variables_outlive_the_memory_they_were_in() {
     let (cluster, sandboxes) = ready().await;
-    let before = sandboxes.templates().await.unwrap();
-    let build =
-        Build { image: "base:2".to_owned(), cpus: 4, memory_mb: 1024, disk_mb: 0, start: vec![], ready_port: None };
-    let id = sandboxes.build("base".to_owned(), build).await.unwrap();
-    let after = sandboxes.templates().await.unwrap();
-    assert_eq!(after.len(), 1);
-    assert_eq!(sandbar_gateway::sandboxes::told(&before[0], "sandbar.template"), id);
-    assert_eq!(sandboxes.create(new()).await.unwrap().vm.cpus, 4);
-    assert_eq!(cluster.machines().len(), 1);
+    let env = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
+    };
+    let id = sandboxes.create(New { env: env(&[("A", "1"), ("B", "2")]), ..new() }).await.unwrap().record.id;
+    let (snapshot, _) = sandboxes.snapshot(&id, None, false).await.unwrap();
+    sandboxes.pause(&id, false).await.unwrap();
+    sandboxes.connect(&id, 60_000).await.unwrap();
+    assert_eq!(cluster.envd_of(id.as_str()).env, env(&[("A", "1"), ("B", "2")]));
+    let made = New { template: snapshot, env: env(&[("B", "3")]), ..new() };
+    let made = sandboxes.create(made).await.unwrap().record.id;
+    assert_eq!(cluster.envd_of(made.as_str()).env, env(&[("A", "1"), ("B", "3")]));
 }
 
 #[tokio::test]

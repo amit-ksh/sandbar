@@ -70,7 +70,7 @@ image = "$address:5000/sandbar/metadata:$tag"
 name = "sandbar"
 image = "$address:5000/sandbar/guest:$tag"
 command = ["/bin/sandbar-guest", "serve"]
-hooks = ["before-capture"]
+hooks = ["before-capture", "after-start-from-point", "after-wake"]
 TOML
 ./virtax-install-linux-x86_64 up cluster.toml
 curl -fsSL --retry 3 "$releases/install-vx.sh" | VIRTAX_VERSION=$VIRTAX_VERSION sh

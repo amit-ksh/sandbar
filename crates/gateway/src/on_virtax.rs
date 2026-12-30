@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::future::join_all;
-use sandbar_core::record::{ID, OWNER};
+use sandbar_core::record::{ENDS, ID, OWNER};
 use sandbar_core::{Egress, Labels};
 use virtax::{
-    Arrival, Bytes, Client, Error, Machine, Missing, Most, Net, RemoveDisks, Rule, Size, TunnelTo, UsesService,
+    Arrival, Bytes, Client, Error, Machine, Missing, Most, Net, Password, RemoveDisks, Rule, Size, TunnelTo,
+    UsesService,
 };
 
 use crate::clock;
@@ -24,7 +25,9 @@ use crate::tunnel;
 
 /// The guest service of the cluster's configuration that runs envd.
 pub const SERVICE: &str = "sandbar";
-const HOLD: [&str; 2] = ["/virtax/services/sandbar/bin/sandbar-guest", "hold"];
+/// Where a machine has the guest agent, whatever its image.
+pub const AGENT: &str = "/virtax/services/sandbar/bin/sandbar-guest";
+const HOLD: [&str; 2] = [AGENT, "hold"];
 const NET: &str = "eth0";
 const PIECE: &str = "piece";
 const BUILDER: &str = "builder";
@@ -218,11 +221,15 @@ impl Cluster for OnVirtax {
         let net = Net::new(NET, network.as_str()).egress(on_the_wire(&spawn.egress));
         let pieces = Pieces { disk: Some(disk.clone()), network: Some(network) };
         if spawn.cold {
-            let size = Size::new(point.shape.cpus, point.shape.memory);
+            let (cpus, memory) = match spawn.size {
+                Some((cpus, memory_mb)) => (cpus, Bytes::mib(memory_mb)),
+                None => (point.shape.cpus, point.shape.memory),
+            };
             let mut machine = self
                 .client
                 .machines()
-                .create_oci(disk.as_str(), size)
+                .create_oci(disk.as_str(), Size::new(cpus, memory))
+                .most(Most::new().cpus(cpus).memory(memory))
                 .command(HOLD)
                 .service(UsesService::new(SERVICE))
                 .net(net);
@@ -239,10 +246,13 @@ impl Cluster for OnVirtax {
         }
     }
 
-    async fn boot(&self, build: Build) -> Result<Vm, Fault> {
-        let of = sandbar_core::SandboxId::random().to_string();
-        let image = self.client.disks().from_image(&build.image).label(OWNER, PIECE).label(ID, &of).wait();
-        let (disk, network) = self.pieces(&of, image).await?;
+    async fn boot(&self, build: Build, labels: &Labels) -> Result<Vm, Fault> {
+        let of = labels.get(ID).cloned().unwrap_or_default();
+        let mut image = self.client.disks().from_image(&build.image).label(OWNER, PIECE).label(ID, &of);
+        if let Some(account) = build.sign_in {
+            image = image.sign_in(account.username, Password::Text(account.password));
+        }
+        let (disk, network) = self.pieces(&of, image.wait()).await?;
         let pieces = Pieces { disk: Some(disk.clone()), network: Some(network.clone()) };
         if build.disk_mb > 0
             && let Err(error) = self.client.disk(disk.as_str()).grow(Bytes::mib(build.disk_mb)).await
@@ -253,19 +263,18 @@ impl Cluster for OnVirtax {
             return Err(error.into());
         }
         let memory = Bytes::mib(build.memory_mb);
-        let labels = Labels::from([(OWNER.to_owned(), BUILDER.to_owned()), (ID.to_owned(), of)]);
         let mut machine = self
             .client
             .machines()
             .create_oci(disk.as_str(), Size::new(build.cpus, memory))
             .most(Most::new().cpus(build.cpus).memory(memory))
-            .command(HOLD.into_iter().map(str::to_owned).chain(build.start))
+            .command(HOLD)
             .service(UsesService::new(SERVICE))
             .net(Net::new(NET, network.as_str()));
-        for (key, value) in &labels {
+        for (key, value) in labels {
             machine = machine.label(key, value);
         }
-        self.started(machine.wait(), pieces, &labels).await
+        self.started(machine.wait(), pieces, labels).await
     }
 
     async fn label(&self, vm: &str, labels: &Labels) -> Result<(), Fault> {
@@ -316,6 +325,11 @@ impl Cluster for OnVirtax {
         }
     }
 
+    async fn relabel(&self, point: &str, labels: &Labels) -> Result<(), Fault> {
+        self.client.point(point).update().labels(labels.clone()).await?;
+        Ok(())
+    }
+
     async fn forget(&self, point: &str) -> Result<(), Fault> {
         self.client.point(point).remove().await?;
         Ok(())
@@ -358,7 +372,11 @@ impl Cluster for OnVirtax {
         let machines = self.client.machines().list().await?;
         let mut swept = 0;
         for machine in &machines {
-            if machine.labels.get(OWNER).is_some_and(|owner| owner == BUILDER) && old(machine.made) {
+            // A build may take long, and says itself when it is over in any case.
+            let ends = machine.labels.get(ENDS).and_then(|ends| ends.parse::<u64>().ok());
+            if machine.labels.get(OWNER).is_some_and(|owner| owner == BUILDER)
+                && ends.is_none_or(|ends| ends < clock::now())
+            {
                 self.destroy(machine.id.as_str()).await?;
                 swept += 1;
             }

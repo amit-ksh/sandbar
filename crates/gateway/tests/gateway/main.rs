@@ -5,15 +5,18 @@
 mod fake;
 mod http;
 mod life;
+mod templates;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fake::Fake;
+use sandbar_core::identity::build_id;
 use sandbar_core::{Keyring, NetworkConfig, OnTimeout};
-use sandbar_gateway::cluster::Build;
+use sandbar_gateway::files::Files;
 use sandbar_gateway::sandboxes::{New, Sandboxes};
+use sandbar_gateway::templates::{From, Job, Recipe, Size, State, Templates};
 
 pub const SECRET: [u8; 32] = [7; 32];
 
@@ -27,10 +30,32 @@ pub fn gateway(cluster: &Arc<Fake>) -> Arc<Sandboxes> {
 pub async fn ready() -> (Arc<Fake>, Arc<Sandboxes>) {
     let cluster = Arc::new(Fake::default());
     let sandboxes = gateway(&cluster);
-    let build =
-        Build { image: "base".to_owned(), cpus: 2, memory_mb: 512, disk_mb: 0, start: vec![], ready_port: Some(8080) };
-    sandboxes.build("base".to_owned(), build).await.unwrap();
+    build(&builder(&cluster), "base", recipe()).await;
     (cluster, sandboxes)
+}
+
+pub const SIZE: Size = Size { cpus: 2, memory_mb: 512, disk_mb: 10_240 };
+
+/// Files go to a directory of each test's own.
+pub fn builder(cluster: &Arc<Fake>) -> Arc<Templates> {
+    Templates::new(cluster.clone(), Files::new(std::env::temp_dir().join(format!("sandbar-{}", build_id()))))
+}
+
+pub fn recipe() -> Recipe {
+    Recipe { from: From::Image("image".to_owned(), None), force: false, steps: vec![], start: None, ready: None }
+}
+
+/// Builds to the end, however that is.
+pub async fn attempt(templates: &Arc<Templates>, name: &str, recipe: Recipe) -> Arc<Job> {
+    let job = templates.ask(name, &[], SIZE).await.unwrap();
+    templates.start(Arc::clone(&job), recipe).unwrap().await.unwrap();
+    job
+}
+
+pub async fn build(templates: &Arc<Templates>, name: &str, recipe: Recipe) -> Arc<Job> {
+    let job = attempt(templates, name, recipe).await;
+    assert_eq!(job.state(), State::Ready);
+    job
 }
 
 pub fn new() -> New {

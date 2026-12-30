@@ -15,6 +15,7 @@ umask 077
 # systemd-resolved answers 127.0.0.1 for any name under localhost, so sandboxes' names need no DNS.
 domain=sandbar.localhost
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 -subj "/CN=sandbar CI" \
+  -addext keyUsage=critical,keyCertSign,cRLSign \
   -keyout ca.key -out ca.pem 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$domain" -keyout tls.key -out tls.csr 2>/dev/null
 openssl x509 -req -in tls.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 7 -out tls.pem \
@@ -29,6 +30,7 @@ export SANDBAR_LISTEN=127.0.0.1:3000
 export SANDBAR_LISTEN_TLS=127.0.0.1:443
 export SANDBAR_CERTIFICATE=$work/tls.pem
 export SANDBAR_KEY=$work/tls.key
+export SANDBAR_FILES=$work/files
 ENV
 # shellcheck disable=SC1091
 . ./gateway.env

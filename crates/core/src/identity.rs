@@ -110,6 +110,12 @@ impl Keyring {
         SandboxId::of(&self.mac("create", idempotency_key))
     }
 
+    /// What lets a file be uploaded without the API key, until a time: E2B's SDK sends none with an upload.
+    #[must_use]
+    pub fn upload_signature(&self, files: &str, until: u64) -> String {
+        hex(&self.mac("upload", &format!("{files}.{until}")))
+    }
+
     /// What a caller shows envd, inside the sandbox.
     #[must_use]
     pub fn envd_token(&self, id: &SandboxId) -> String {
@@ -121,6 +127,22 @@ impl Keyring {
     pub fn traffic_token(&self, id: &SandboxId) -> String {
         self.derive("traffic", id)
     }
+}
+
+/// The id of the template of this name. It follows from the name, so it is known before there is a build.
+#[must_use]
+pub fn template_id(name: &str) -> String {
+    SandboxId::of(&Sha256::digest(format!("template {name}"))).to_string()
+}
+
+/// A build's id, which E2B's clients read as a UUID.
+#[must_use]
+pub fn build_id() -> String {
+    let mut bytes: [u8; 16] = rand::rng().random();
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let text = hex(&bytes);
+    [&text[..8], &text[8..12], &text[12..16], &text[16..20], &text[20..]].join("-")
 }
 
 /// The hash by which envd knows its token, as E2B's `keys.HashAccessToken` writes it. This is all the cluster and the

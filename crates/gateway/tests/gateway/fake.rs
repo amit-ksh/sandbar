@@ -1,5 +1,6 @@
 //! A cluster in memory. Its machines run a stand-in for envd that guards its token as envd does, and what the metadata
-//! service would say of a machine it reads from the machine's labels, as the metadata service does.
+//! service would say of a machine it reads from the machine's labels, as the metadata service does. Its shell knows a
+//! few words, which are at [`shell`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
@@ -9,6 +10,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -26,12 +30,25 @@ pub const EVERYWHERE: u16 = 8080;
 pub const LOOPBACK_ONLY: u16 = 8081;
 pub const HTTPS: u16 = 8443;
 
-/// The memory of envd, which a point copies and a cold boot loses.
+/// What envd has in its memory, which a point copies and a cold boot loses, and on its disk, which stays.
 #[derive(Clone, Debug, Default)]
 pub struct Envd {
     pub token: Option<String>,
     pub env: BTreeMap<String, String>,
     pub greeted: u32,
+    pub user: String,
+    pub workdir: Option<String>,
+    /// A command `serve` runs.
+    pub serves: bool,
+    /// Whom each command of a template ran as, where, and what it was.
+    pub ran: Vec<String>,
+    pub disk: BTreeMap<String, Vec<u8>>,
+}
+
+impl Envd {
+    fn booted(self) -> Self {
+        Self { disk: self.disk, ..Self::default() }
+    }
 }
 
 struct Machine {
@@ -47,6 +64,7 @@ struct State {
     machines: HashMap<String, Machine>,
     points: HashMap<String, (Point, Envd)>,
     dialed: u32,
+    booted: u32,
     /// Calls that fail the next time they are made.
     broken: Vec<&'static str>,
 }
@@ -76,6 +94,17 @@ impl Fake {
 
     pub fn dialed(&self) -> u32 {
         self.state().dialed
+    }
+
+    /// How many machines booted from an image.
+    pub fn booted(&self) -> u32 {
+        self.state().booted
+    }
+
+    pub fn points_of(&self, owner: &str) -> Vec<Point> {
+        let state = self.state();
+        let points = state.points.values().map(|(point, _)| point.clone());
+        points.filter(|point| point.labels[OWNER] == owner).collect()
     }
 
     pub fn machines(&self) -> Vec<Vm> {
@@ -145,13 +174,15 @@ impl Cluster for Fake {
             state.points.get(&spawn.point).cloned().ok_or_else(|| Fault::Missing("no such point".to_owned()))?
         };
         tokio::time::sleep(Duration::from_millis(5)).await;
-        let envd = if spawn.cold { Envd::default() } else { envd };
-        Ok(self.add(spawn.labels, spawn.egress, envd, (point.cpus, point.memory_mb)))
+        let envd = if spawn.cold { envd.booted() } else { envd };
+        let size = spawn.size.unwrap_or((point.cpus, point.memory_mb));
+        Ok(self.add(spawn.labels, spawn.egress, envd, size))
     }
 
-    async fn boot(&self, build: Build) -> Result<Vm, Fault> {
-        let labels = Labels::from([(OWNER.to_owned(), "builder".to_owned())]);
-        Ok(self.add(labels, Egress::Everything, Envd::default(), (build.cpus, build.memory_mb)))
+    async fn boot(&self, build: Build, labels: &Labels) -> Result<Vm, Fault> {
+        self.check("boot")?;
+        self.state().booted += 1;
+        Ok(self.add(labels.clone(), Egress::Everything, Envd::default(), (build.cpus, build.memory_mb)))
     }
 
     async fn label(&self, vm: &str, labels: &Labels) -> Result<(), Fault> {
@@ -169,7 +200,8 @@ impl Cluster for Fake {
             machine.runs = None;
             machine.vm.phase = if memory { Phase::Asleep } else { Phase::Off };
             if !memory {
-                *machine.envd.lock().unwrap() = Envd::default();
+                let mut envd = machine.envd.lock().unwrap();
+                *envd = std::mem::take(&mut *envd).booted();
             }
         })
     }
@@ -198,6 +230,13 @@ impl Cluster for Fake {
         };
         state.points.insert(id.clone(), (point, envd));
         Ok(id)
+    }
+
+    async fn relabel(&self, point: &str, labels: &Labels) -> Result<(), Fault> {
+        let mut state = self.state();
+        let (point, _) = state.points.get_mut(point).ok_or_else(|| Fault::Missing("no such point".to_owned()))?;
+        point.labels = labels.clone();
+        Ok(())
     }
 
     async fn forget(&self, point: &str) -> Result<(), Fault> {
@@ -294,7 +333,13 @@ async fn as_envd(labels: &Labels, envd: &Mutex<Envd>, request: Request<Incoming>
         envd.token = given.or_else(|| envd.token.clone());
         envd.greeted += 1;
         if let Some(env) = body["envVars"].as_object() {
-            envd.env.extend(env.iter().map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned())));
+            envd.env = env.iter().map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned())).collect();
+        }
+        if let Some(user) = body["defaultUser"].as_str() {
+            user.clone_into(&mut envd.user);
+        }
+        if let Some(workdir) = body["defaultWorkdir"].as_str() {
+            envd.workdir = Some(workdir.to_owned());
         }
         let mut answer = plain(StatusCode::NO_CONTENT, "");
         answer.headers_mut().insert("x-envd-version", "0.14.0".parse().unwrap());
@@ -307,6 +352,13 @@ async fn as_envd(labels: &Labels, envd: &Mutex<Envd>, request: Request<Incoming>
     }
     match path.as_str() {
         "/health" => plain(StatusCode::NO_CONTENT, ""),
+        "/envs" => {
+            let mut env = now.env;
+            env.insert("E2B_SANDBOX_ID".to_owned(), "its own".to_owned());
+            plain(StatusCode::OK, json!(env).to_string())
+        }
+        "/files" => files(envd, request).await,
+        "/process.Process/Start" => process(envd, request).await,
         "/env" => plain(StatusCode::OK, json!(now.env).to_string()),
         "/metrics" => {
             let ts = clock::now() / 1000;
@@ -314,6 +366,101 @@ async fn as_envd(labels: &Labels, envd: &Mutex<Envd>, request: Request<Incoming>
         }
         _ => plain(StatusCode::NOT_FOUND, ""),
     }
+}
+
+async fn files(envd: &Mutex<Envd>, request: Request<Incoming>) -> Response<Body> {
+    let query = request.uri().query().unwrap().to_owned();
+    let path = query.split('&').find_map(|pair| pair.strip_prefix("path=")).unwrap();
+    let path = percent_encoding::percent_decode_str(path).decode_utf8().unwrap().into_owned();
+    if request.method() == "GET" {
+        return match envd.lock().unwrap().disk.get(&path) {
+            Some(content) => plain(StatusCode::OK, content.clone()),
+            None => plain(StatusCode::NOT_FOUND, ""),
+        };
+    }
+    let said: usize = request.headers()["content-length"].to_str().unwrap().parse().unwrap();
+    let content = request.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(content.len(), said);
+    envd.lock().unwrap().disk.insert(path, content.to_vec());
+    plain(StatusCode::OK, "[]")
+}
+
+/// `echo WORDS`, `exit CODE`, `slow` which takes most of a second, `serve` which never ends, `ready` which succeeds once
+/// that runs, and of the steps' own scripts what they answer. Everything else succeeds and says nothing.
+async fn shell(envd: &Mutex<Envd>, text: &str, env: &BTreeMap<String, String>) -> (String, i32) {
+    let of = |name: &str| env.get(name).cloned().unwrap_or_default();
+    if let Some(quoted) = text.strip_prefix("printf '%s' ") {
+        let mut filled = quoted.trim_matches('"').to_owned();
+        for (name, value) in env {
+            filled = filled.replace(&format!("${name}"), value);
+        }
+        return (filled, 0);
+    }
+    if text.contains("cd \"$to\" && pwd") {
+        let to = of("SANDBAR_TO");
+        let at = if of("SANDBAR_AT").is_empty() { "/home/user".to_owned() } else { of("SANDBAR_AT") };
+        return (if to.starts_with('/') { format!("{to}\n") } else { format!("a profile speaks\n{at}/{to}\n") }, 0);
+    }
+    if text.contains("tar -xf") {
+        let mut envd = envd.lock().unwrap();
+        let archive = envd.disk.remove(&format!("/tmp/{}.tar", of("SANDBAR_FILES"))).unwrap();
+        let place =
+            format!("{} {} {} {}", of("SANDBAR_FROM"), of("SANDBAR_TO"), of("SANDBAR_OWNER"), of("SANDBAR_MODE"));
+        envd.disk.insert(place.trim_end().to_owned(), archive);
+        return (String::new(), 0);
+    }
+    match text.split_once(' ') {
+        Some(("echo", words)) => (format!("{words}\n"), 0),
+        Some(("exit", code)) => (String::new(), code.parse().unwrap()),
+        None if text == "slow" => {
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            (String::new(), 0)
+        }
+        None if text == "ready" => (String::new(), i32::from(!envd.lock().unwrap().serves)),
+        _ => (String::new(), 0),
+    }
+}
+
+/// `process.Process/Start`, in Connect's framing.
+async fn process(envd: &Mutex<Envd>, request: Request<Incoming>) -> Response<Body> {
+    let basic = request.headers()["authorization"].to_str().unwrap().strip_prefix("Basic ").unwrap().to_owned();
+    let user = String::from_utf8(STANDARD.decode(basic).unwrap()).unwrap().trim_end_matches(':').to_owned();
+    let body = request.into_body().collect().await.unwrap().to_bytes();
+    let asked: Value = serde_json::from_slice(&body[5..]).unwrap();
+    let process = &asked["process"];
+    let text = process["args"][2].as_str().unwrap().to_owned();
+    let env: BTreeMap<String, String> = serde_json::from_value(process["envs"].clone()).unwrap();
+    let at = process["cwd"].as_str().unwrap_or("~").to_owned();
+    if !text.contains("SANDBAR_") && !text.starts_with("printf") {
+        envd.lock().unwrap().ran.push(format!("{user} {at} {text}"));
+    }
+    let framed = |flags: u8, message: Value| {
+        let text = message.to_string();
+        let mut frame = vec![flags];
+        frame.extend(u32::try_from(text.len()).unwrap().to_be_bytes());
+        frame.extend(text.as_bytes());
+        frame
+    };
+    let mut frames = vec![framed(0, json!({ "event": { "start": { "pid": 7 } } }))];
+    if text == "serve" {
+        envd.lock().unwrap().serves = true;
+        let first = frames.remove(0);
+        let forever = futures_util::stream::once(async { Ok::<_, Infallible>(first) });
+        return plain(StatusCode::OK, Body::from_stream(forever.chain(futures_util::stream::pending())));
+    }
+    let (said, code) = shell(envd, &text, &env).await;
+    if !said.is_empty() {
+        frames.push(framed(0, json!({ "event": { "data": { "stdout": STANDARD.encode(said) } } })));
+    }
+    // As JSON has it: what is zero is left out.
+    let end = if code == 0 {
+        json!({ "status": "exit status 0" })
+    } else {
+        json!({ "exitCode": code, "status": format!("exit status {code}") })
+    };
+    frames.push(framed(0, json!({ "event": { "end": end } })));
+    frames.push(framed(2, json!({})));
+    plain(StatusCode::OK, frames.concat())
 }
 
 /// A server of the user's: it says what it was asked, sends slowly, or goes on in a protocol of its own.

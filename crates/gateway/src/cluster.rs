@@ -64,20 +64,33 @@ pub struct Spawn {
     pub point: String,
     /// Boot from the point's disk, leaving its memory.
     pub cold: bool,
+    /// CPUs and memory, for one that boots. One that goes on from memory has the size it had.
+    pub size: Option<(u32, u64)>,
     pub labels: Labels,
     pub egress: Egress,
+}
+
+/// An account at the registry of an image.
+#[derive(Clone)]
+pub struct SignIn {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignIn(..)")
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Build {
     pub image: String,
+    pub sign_in: Option<SignIn>,
     pub cpus: u32,
     pub memory_mb: u64,
+    /// The disk is grown to this, when it is smaller.
     pub disk_mb: u64,
-    /// What runs in it besides envd: a program and its arguments. The image's own command is not run.
-    pub start: Vec<String>,
-    /// The port it answers on once it is ready to be a template.
-    pub ready_port: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,7 +116,7 @@ pub trait Cluster: Send + Sync + 'static {
     async fn spawn(&self, spawn: Spawn) -> Result<Vm, Fault>;
 
     /// Boots a machine from an image, with envd in it.
-    async fn boot(&self, build: Build) -> Result<Vm, Fault>;
+    async fn boot(&self, build: Build, labels: &Labels) -> Result<Vm, Fault>;
 
     /// Gives a machine exactly these labels.
     async fn label(&self, vm: &str, labels: &Labels) -> Result<(), Fault>;
@@ -118,6 +131,9 @@ pub trait Cluster: Send + Sync + 'static {
 
     /// Takes a point of a machine and waits until machines can start from it.
     async fn capture(&self, vm: &str, labels: &Labels) -> Result<String, Fault>;
+
+    /// Gives a point exactly these labels.
+    async fn relabel(&self, point: &str, labels: &Labels) -> Result<(), Fault>;
 
     async fn forget(&self, point: &str) -> Result<(), Fault>;
 

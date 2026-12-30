@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use futures_util::future::join_all;
 use percent_encoding::percent_decode_str;
 use sandbar_core::identity::{fingerprint, same};
-use sandbar_core::record::{ALIAS, DISK, ENVD, ID, TEMPLATE};
+use sandbar_core::record::{ALIAS, ID, TEMPLATE};
 use sandbar_core::{NetworkConfig, OnTimeout, SandboxId};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -23,20 +23,23 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::clock;
-use crate::cluster::{Build, Fault, Phase, Point};
+use crate::cluster::{Fault, Phase};
 use crate::envd::Metrics;
 use crate::sandboxes::{New, Once, Sandbox, Sandboxes, told};
+use crate::template_api;
+use crate::templates::Templates;
 
 const MOST_LISTED: usize = 100;
 const MOST_FORKS: usize = 100;
 
 pub struct Api {
     pub sandboxes: Arc<Sandboxes>,
+    pub templates: Arc<Templates>,
     pub domain: String,
     pub key: String,
 }
 
-type Shared = State<Arc<Api>>;
+pub type Shared = State<Arc<Api>>;
 
 pub struct Failure {
     status: StatusCode,
@@ -44,7 +47,7 @@ pub struct Failure {
     message: String,
 }
 
-fn refused(message: impl Into<String>) -> Failure {
+pub fn refused(message: impl Into<String>) -> Failure {
     Failure { status: StatusCode::BAD_REQUEST, code: None, message: message.into() }
 }
 
@@ -83,9 +86,9 @@ impl IntoResponse for Failure {
     }
 }
 
-type Answer<T> = Result<T, Failure>;
+pub type Answer<T> = Result<T, Failure>;
 
-fn read<T: DeserializeOwned>(body: &Bytes) -> Answer<T> {
+pub fn read<T: DeserializeOwned>(body: &Bytes) -> Answer<T> {
     let body: &[u8] = if body.is_empty() { b"{}" } else { body };
     serde_json::from_slice(body).map_err(|error| refused(format!("the request cannot be read: {error}")))
 }
@@ -117,10 +120,8 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/sandboxes/{id}/snapshots", post(snapshot))
         .route("/sandboxes/{id}/metrics", get(metrics))
         .route("/snapshots", get(snapshots))
-        .route("/templates", get(templates))
         .route("/templates/{id}", delete(forget))
-        .route("/templates/aliases/{alias}", get(alias))
-        .route("/sandbar/templates", post(build))
+        .merge(template_api::router())
         .fallback(async || Failure {
             status: StatusCode::NOT_FOUND,
             code: None,
@@ -128,6 +129,7 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .layer(middleware::from_fn_with_state(Arc::clone(&api), let_in))
         .route("/health", get(async || StatusCode::OK))
+        .merge(template_api::uploads())
         .with_state(api)
 }
 
@@ -299,9 +301,9 @@ async fn create_v2(State(api): Shared, headers: HeaderMap, body: Bytes) -> Answe
 
 // Finding them.
 
-type Asked = Query<Vec<(String, String)>>;
+pub type Asked = Query<Vec<(String, String)>>;
 
-fn given<'a>(asked: &'a [(String, String)], name: &'a str) -> impl Iterator<Item = &'a str> {
+pub fn given<'a>(asked: &'a [(String, String)], name: &'a str) -> impl Iterator<Item = &'a str> {
     asked.iter().filter(move |(key, _)| key == name).map(|(_, value)| value.as_str())
 }
 
@@ -335,7 +337,7 @@ fn limit(asked: &[(String, String)]) -> Answer<usize> {
 
 /// One page of what is in order, and the token of the next. A token names the last thing seen by its time and id, so
 /// things that come and go meanwhile shift nothing.
-fn page<T>(
+pub fn page<T>(
     all: Vec<T>,
     newest_first: bool,
     asked: &[(String, String)],
@@ -362,7 +364,7 @@ fn page<T>(
     Ok((page.into_iter().map(|(_, one)| one).collect(), next))
 }
 
-fn with_next(next: Option<String>, body: Value) -> Response {
+pub fn with_next(next: Option<String>, body: Value) -> Response {
     let mut answer = Json(body).into_response();
     if let Some(next) = next.and_then(|next| HeaderValue::from_str(&next).ok()) {
         answer.headers_mut().insert("x-next-token", next);
@@ -535,7 +537,7 @@ async fn fork(State(api): Shared, Path(id): Path<String>, body: Bytes) -> Answer
     Ok((StatusCode::CREATED, Json(forks)).into_response())
 }
 
-// Snapshots and templates.
+// Snapshots.
 
 #[derive(Deserialize)]
 struct Snapshot {
@@ -567,75 +569,9 @@ async fn snapshots(State(api): Shared, Query(asked): Asked) -> Answer<Response> 
     Ok(with_next(next, body))
 }
 
-fn template(point: &Point) -> Value {
-    let made = clock::text(point.made);
-    json!({
-        "templateID": told(point, TEMPLATE),
-        "buildID": point.id,
-        "cpuCount": point.cpus,
-        "memoryMB": point.memory_mb,
-        "diskSizeMB": told(point, DISK).parse::<u64>().unwrap_or(0),
-        "public": false,
-        "aliases": [told(point, ALIAS)],
-        "names": [told(point, ALIAS)],
-        "createdAt": made,
-        "updatedAt": made,
-        "createdBy": null,
-        "lastSpawnedAt": null,
-        "spawnCount": 0,
-        "buildCount": 1,
-        "envdVersion": told(point, ENVD),
-        "buildStatus": "ready",
-    })
-}
-
-async fn templates(State(api): Shared) -> Answer<Json<Value>> {
-    Ok(Json(api.sandboxes.templates().await?.iter().map(template).collect()))
-}
-
-async fn alias(State(api): Shared, Path(alias): Path<String>) -> Answer<Json<Value>> {
-    let found = api.sandboxes.templates().await?.into_iter().find(|point| told(point, ALIAS) == alias);
-    let point = found.ok_or_else(|| Fault::Missing(format!("template '{alias}' not found")))?;
-    Ok(Json(json!({ "templateID": told(&point, TEMPLATE), "public": false })))
-}
-
 async fn forget(State(api): Shared, Path(id): Path<String>) -> Answer<StatusCode> {
     api.sandboxes.forget(&id).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NewTemplate {
-    name: String,
-    image: String,
-    cpu_count: Option<u32>,
-    #[serde(rename = "memoryMB")]
-    memory_mb: Option<u64>,
-    #[serde(rename = "diskSizeMB")]
-    disk_mb: Option<u64>,
-    #[serde(default)]
-    start: Vec<String>,
-    ready_port: Option<u16>,
-}
-
-async fn build(State(api): Shared, body: Bytes) -> Answer<Response> {
-    let asked: NewTemplate = read(&body)?;
-    let fits = (1..=128).contains(&asked.name.len())
-        && asked.name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte));
-    if !fits {
-        return Err(refused("a template's name has 1 to 128 lowercase letters, digits, hyphens and underscores"));
-    }
-    let build = Build {
-        image: asked.image,
-        cpus: asked.cpu_count.unwrap_or(2),
-        memory_mb: asked.memory_mb.unwrap_or(512),
-        disk_mb: asked.disk_mb.unwrap_or(0),
-        start: asked.start,
-        ready_port: asked.ready_port,
-    };
-    let id = api.sandboxes.build(asked.name, build).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "templateID": id }))).into_response())
 }
 
 // What they use.

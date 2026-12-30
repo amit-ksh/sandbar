@@ -23,6 +23,15 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Each command that runs in a sandbox is a stream that stays open, all on one connection of the SDK's.
 const STREAMS: u32 = 1_000;
 
+/// Whether a request came over TLS, for an answer that has to name this server.
+#[derive(Clone, Copy, Debug)]
+pub struct Secure(pub bool);
+
+fn with(mut request: Request<Body>, secure: Secure) -> Request<Body> {
+    request.extensions_mut().insert(secure);
+    request
+}
+
 pub struct Front {
     pub api: Router,
     pub proxy: Arc<Proxy>,
@@ -32,7 +41,7 @@ impl Front {
     pub async fn answer(&self, request: Request<Body>, from: SocketAddr, secure: bool) -> Response<Body> {
         match self.proxy.target(&request) {
             Some(target) => self.proxy.forward(target, request, from, secure).await,
-            None => match self.api.clone().oneshot(request).await {
+            None => match self.api.clone().oneshot(with(request, Secure(secure))).await {
                 Ok(answer) => answer,
                 Err(never) => match never {},
             },

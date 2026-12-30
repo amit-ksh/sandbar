@@ -15,22 +15,21 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use sandbar_core::identity::{same, token_hash};
 use sandbar_core::record::{ALIAS, DISK, ENVD, ID, OWNER, TEMPLATE};
-use sandbar_core::{Egress, Keyring, Labels, NetworkConfig, OnTimeout, Record, SandboxId};
+use sandbar_core::{Context, Egress, Keyring, Labels, NetworkConfig, OnTimeout, Record, SandboxId};
 use tokio::sync::Notify;
 
 use crate::clock;
-use crate::cluster::{Build, Cluster, Fault, Io, Phase, Point, Spawn, To, Vm};
+use crate::cluster::{Cluster, Fault, Io, Phase, Point, Spawn, To, Vm};
 use crate::envd::{self, Greeting, Metrics};
+use crate::templates::{SNAPSHOTS, TEMPLATES, matches};
 
-const WARM: Duration = Duration::from_secs(10);
-const COLD: Duration = Duration::from_secs(60);
+pub const WARM: Duration = Duration::from_secs(10);
+pub const COLD: Duration = Duration::from_secs(60);
 const TRY_AGAIN: u64 = 2_000;
 /// The least a sandbox runs for once traffic has woken it.
 const WOKEN: u64 = 300_000;
 const FORKS_AT_ONCE: usize = 8;
 const COLD_START: &str = "sandbar.cold";
-const TEMPLATES: &str = "template";
-const SNAPSHOTS: &str = "snapshot";
 const PIECE: &str = "piece";
 
 #[derive(Clone, Debug)]
@@ -125,6 +124,10 @@ impl Drop for Making {
     }
 }
 
+fn greeting<'a>(record: &'a Record, token: &'a str, env: Option<&'a BTreeMap<String, String>>) -> Greeting<'a> {
+    Greeting { token: Some(token), env, user: Some(&record.user), workdir: record.workdir.as_deref() }
+}
+
 fn no_sandbox(id: &SandboxId) -> Fault {
     Fault::Missing(format!("Sandbox {id} not found"))
 }
@@ -133,7 +136,8 @@ fn unfit(error: impl std::fmt::Display) -> Fault {
     Fault::Invalid(error.to_string())
 }
 
-async fn to_the_end<T: Send + 'static>(
+/// Runs work that is not left half done when its caller hangs up.
+pub async fn to_the_end<T: Send + 'static>(
     work: impl Future<Output = Result<T, Fault>> + Send + 'static,
 ) -> Result<T, Fault> {
     tokio::spawn(work).await.unwrap_or_else(|error| Err(Fault::Internal(format!("a change broke off: {error}"))))
@@ -144,7 +148,8 @@ fn untagged(name: &str) -> &str {
     name.split_once(':').map_or(name, |(name, _)| name)
 }
 
-fn is_kind(point: &Point, kind: &str) -> bool {
+#[must_use]
+pub fn is_kind(point: &Point, kind: &str) -> bool {
     point.labels.get(OWNER).is_some_and(|owner| owner == kind)
 }
 
@@ -202,7 +207,7 @@ impl Sandboxes {
                     // One whose create was cut off may never have been given its token. Giving it again does no harm.
                     if vm.phase == Phase::Running {
                         let token = self.keyring.envd_token(&record.id);
-                        let greeting = Greeting { token: Some(&token), env: None };
+                        let greeting = greeting(&record, &token, None);
                         if let Err(error) = envd::greet(&*self.cluster, &vm.id, greeting, WARM).await {
                             tracing::warn!(id = %record.id, %error, "a sandbox taken over does not answer");
                         }
@@ -304,6 +309,9 @@ impl Sandboxes {
 
     /// Its turn is held.
     async fn rest(&self, entry: &Entry, mut sandbox: Sandbox, memory: bool) -> Result<(), Fault> {
+        if !memory {
+            self.put_variables_by(&sandbox).await;
+        }
         self.cluster.suspend(&sandbox.vm.id, memory).await?;
         sandbox.vm.phase = if memory { Phase::Asleep } else { Phase::Off };
         entry.set(Some(sandbox));
@@ -315,16 +323,43 @@ impl Sandboxes {
     }
 
     async fn source(&self, name: &str) -> Result<Point, Fault> {
-        let wanted = untagged(name);
         self.cluster
             .points()
             .await?
             .into_iter()
-            .filter(|point| is_kind(point, TEMPLATES) || is_kind(point, SNAPSHOTS))
-            .filter(|point| told(point, TEMPLATE) == wanted || told(point, ALIAS) == wanted)
+            .filter(|point| matches(point, name))
             // One built again has the name of the one before until that is removed.
             .max_by_key(|point| point.made)
             .ok_or_else(|| Fault::Missing(format!("template '{name}' not found")))
+    }
+
+    /// Tells a machine who it is. One that booted has forgotten the variables it had, and is given them back.
+    async fn introduce(
+        &self,
+        vm: &str,
+        record: &Record,
+        env: Option<&BTreeMap<String, String>>,
+        cold: bool,
+    ) -> Result<(), Fault> {
+        let token = self.keyring.envd_token(&record.id);
+        let within = if cold { COLD } else { WARM };
+        envd::greet(&*self.cluster, vm, greeting(record, &token, env), within).await?;
+        if cold {
+            let mut kept = envd::variables_put_by(&*self.cluster, vm, &token).await?;
+            if !kept.is_empty() {
+                kept.extend(env.into_iter().flatten().map(|(name, value)| (name.clone(), value.clone())));
+                envd::greet(&*self.cluster, vm, greeting(record, &token, Some(&kept)), WARM).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A sandbox that does not answer is let go of all the same: it would otherwise never end.
+    async fn put_variables_by(&self, sandbox: &Sandbox) {
+        let token = self.keyring.envd_token(&sandbox.record.id);
+        if let Err(error) = envd::put_variables_by(&*self.cluster, &sandbox.vm.id, &token).await {
+            tracing::warn!(id = %sandbox.record.id, %error, "a sandbox loses its variables with its memory");
+        }
     }
 
     /// Starts a machine and gives it its identity. Until envd has its own token nobody else is told of it.
@@ -334,11 +369,9 @@ impl Sandboxes {
         record: Record,
         env: Option<&BTreeMap<String, String>>,
     ) -> Result<Sandbox, Fault> {
-        let token = self.keyring.envd_token(&record.id);
-        let within = if spawn.cold { COLD } else { WARM };
+        let cold = spawn.cold;
         let vm = self.cluster.spawn(spawn).await?;
-        let greeting = Greeting { token: Some(&token), env };
-        if let Err(fault) = envd::greet(&*self.cluster, &vm.id, greeting, within).await {
+        if let Err(fault) = self.introduce(&vm.id, &record, env, cold).await {
             if let Err(error) = self.cluster.destroy(&vm.id).await {
                 tracing::warn!(id = %record.id, %error, "a sandbox that did not start is left");
                 // It is reaped like any other.
@@ -355,15 +388,23 @@ impl Sandboxes {
         let this = Arc::clone(self);
         to_the_end(async move {
             let egress = Egress::plan(&new.network, new.internet).map_err(unfit)?;
+            // A request sent again finds its sandbox even when the template has gone meanwhile.
+            let source = this.source(&new.template).await;
+            let context = match &source {
+                Ok(point) => Context::get(&point.labels).map_err(unfit)?,
+                Err(_) => Context::default(),
+            };
+            let mut env = context.env;
+            env.extend(new.env);
             let id = new.once.as_ref().map_or_else(SandboxId::random, |once| this.keyring.id_for(&once.key));
             let _making = match &new.once {
-                Some(once) => match this.made_before(&id, once, &new.env).await? {
+                Some(once) => match this.made_before(&id, once, &env).await? {
                     Made::Before(sandbox) => return Ok(*sandbox),
                     Made::Not(making) => Some(making),
                 },
                 None => None,
             };
-            let source = this.source(&new.template).await?;
+            let source = source?;
             if new.cpus.is_some_and(|cpus| cpus != source.cpus)
                 || new.memory_mb.is_some_and(|memory| memory != source.memory_mb)
             {
@@ -387,11 +428,13 @@ impl Sandboxes {
                 internet: new.internet,
                 envd: told(&source, ENVD).to_owned(),
                 disk_mb: told(&source, DISK).parse().unwrap_or(0),
+                user: context.user,
+                workdir: context.workdir,
                 metadata: new.metadata,
             };
             let labels = this.labels(&record)?;
             let cold = source.labels.contains_key(COLD_START);
-            this.start(Spawn { point: source.id, cold, labels, egress }, record, Some(&new.env)).await
+            this.start(Spawn { point: source.id, cold, size: None, labels, egress }, record, Some(&env)).await
         })
         .await
     }
@@ -413,7 +456,7 @@ impl Sandboxes {
         // A gateway that ended in the middle of the first request may have left it without its variables.
         if sandbox.vm.phase == Phase::Running {
             let token = self.keyring.envd_token(id);
-            let greeting = Greeting { token: Some(&token), env: Some(env) };
+            let greeting = greeting(&sandbox.record, &token, Some(env));
             envd::greet(&*self.cluster, &sandbox.vm.id, greeting, WARM).await?;
         }
         Ok(Made::Before(Box::new(sandbox)))
@@ -477,10 +520,8 @@ impl Sandboxes {
             let record = Record { ends, timeout, ..sandbox.record.clone() };
             this.put(&mut sandbox, record).await?;
             sandbox.vm = this.cluster.resume(&sandbox.vm.id).await?;
-            let token = this.keyring.envd_token(&sandbox.record.id);
-            let within = if slept == Phase::Off { COLD } else { WARM };
-            let greeting = Greeting { token: Some(&token), env: None };
-            if let Err(fault) = envd::greet(&*this.cluster, &sandbox.vm.id, greeting, within).await {
+            let cold = slept == Phase::Off;
+            if let Err(fault) = this.introduce(&sandbox.vm.id, &sandbox.record, None, cold).await {
                 // An envd that booted again and was given no token would serve anybody.
                 if let Err(error) = this.cluster.suspend(&sandbox.vm.id, slept == Phase::Asleep).await {
                     tracing::warn!(id = %sandbox.record.id, %error, "a sandbox that woke badly runs on");
@@ -585,7 +626,7 @@ impl Sandboxes {
                     let (this, point, egress) = (&this, point.clone(), source.vm.egress.clone());
                     async move {
                         let labels = this.labels(&record)?;
-                        this.start(Spawn { point, cold: false, labels, egress }, record, None).await
+                        this.start(Spawn { point, cold: false, size: None, labels, egress }, record, None).await
                     }
                 })
                 .buffered(FORKS_AT_ONCE)
@@ -635,8 +676,16 @@ impl Sandboxes {
             if let Some(name) = &name {
                 labels.insert(ALIAS.to_owned(), name.clone());
             }
+            // The start command's work is in the snapshot already, so nothing built on one runs it again.
+            let context = Context {
+                user: sandbox.record.user.clone(),
+                workdir: sandbox.record.workdir.clone(),
+                ..Context::default()
+            };
+            context.put(&mut labels).map_err(unfit)?;
             if !memory {
                 labels.insert(COLD_START.to_owned(), "true".to_owned());
+                this.put_variables_by(&sandbox).await;
             }
             this.cluster.capture(&sandbox.vm.id, &labels).await?;
             for point in before {
@@ -653,83 +702,21 @@ impl Sandboxes {
         Ok(self.cluster.points().await?.into_iter().filter(|point| is_kind(point, SNAPSHOTS)).collect())
     }
 
-    pub async fn templates(&self) -> Result<Vec<Point>, Fault> {
-        Ok(self.cluster.points().await?.into_iter().filter(|point| is_kind(point, TEMPLATES)).collect())
-    }
-
     /// Removes a template or a snapshot. Sandboxes made from it keep running.
     pub async fn forget(&self, name: &str) -> Result<(), Fault> {
-        let found = self.source(name).await?;
-        let id = told(&found, TEMPLATE).to_owned();
-        for point in self.cluster.points().await? {
-            if told(&point, TEMPLATE) == id && (is_kind(&point, TEMPLATES) || is_kind(&point, SNAPSHOTS)) {
-                self.cluster.forget(&point.id).await?;
-            }
+        let wanted = untagged(name);
+        let mut points = self.cluster.points().await?;
+        points.retain(|point| {
+            (is_kind(point, TEMPLATES) || is_kind(point, SNAPSHOTS))
+                && (told(point, TEMPLATE) == wanted || told(point, ALIAS) == wanted)
+        });
+        if points.is_empty() {
+            return Err(Fault::Missing(format!("template '{name}' not found")));
+        }
+        for point in points {
+            self.cluster.forget(&point.id).await?;
         }
         Ok(())
-    }
-
-    /// Makes a template of an image: boots it once, lets envd come up in it, and takes a point of it there. Every
-    /// sandbox of the template then starts with envd already running.
-    pub async fn build(self: &Arc<Self>, name: String, build: Build) -> Result<String, Fault> {
-        let this = Arc::clone(self);
-        to_the_end(async move {
-            let before: Vec<Point> =
-                this.cluster.points().await?.into_iter().filter(|point| told(point, ALIAS) == name).collect();
-            if before.iter().any(|point| is_kind(point, SNAPSHOTS)) {
-                return Err(Fault::Conflict("a snapshot has this name".to_owned()));
-            }
-            let id = before
-                .first()
-                .map_or_else(|| SandboxId::random().to_string(), |point| told(point, TEMPLATE).to_owned());
-            let ready_port = build.ready_port;
-            let vm = this.cluster.boot(build).await?;
-            let taken = async {
-                // No token: the first of a sandbox's own is then the first envd ever has.
-                let version = envd::greet(&*this.cluster, &vm.id, Greeting::default(), COLD).await?;
-                if let Some(port) = ready_port {
-                    this.listens(&vm, port).await?;
-                }
-                let disk = envd::metrics(&*this.cluster, &vm.id, "").await.map_or(0, |now| now.disk_total);
-                let labels = Labels::from([
-                    (OWNER.to_owned(), TEMPLATES.to_owned()),
-                    (TEMPLATE.to_owned(), id.clone()),
-                    (ALIAS.to_owned(), name),
-                    (ENVD.to_owned(), version),
-                    (DISK.to_owned(), (disk / (1024 * 1024)).to_string()),
-                ]);
-                this.cluster.capture(&vm.id, &labels).await
-            }
-            .await;
-            if let Err(error) = this.cluster.destroy(&vm.id).await {
-                tracing::warn!(machine = vm.id, %error, "a template's builder is left for the sweep");
-            }
-            taken?;
-            for point in before {
-                this.cluster.forget(&point.id).await?;
-            }
-            Ok(id)
-        })
-        .await
-    }
-
-    /// Waits until something in a machine listens on a port.
-    async fn listens(&self, vm: &Vm, port: u16) -> Result<(), Fault> {
-        let until = tokio::time::Instant::now() + COLD;
-        let places = [Some(To::Loopback), vm.address.clone().map(To::Address)];
-        loop {
-            for to in places.iter().flatten() {
-                match self.cluster.dial(&vm.id, to, port).await {
-                    Ok(_) => return Ok(()),
-                    Err(Fault::Unavailable(_)) => {}
-                    Err(fault) => return Err(fault),
-                }
-            }
-            if tokio::time::Instant::now() >= until {
-                return Err(Fault::Unavailable(format!("nothing came to listen on port {port}")));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
     }
 
     pub async fn metrics(&self, id: &SandboxId) -> Result<Option<Metrics>, Fault> {

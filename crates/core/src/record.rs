@@ -9,6 +9,9 @@
 
 use std::collections::BTreeMap;
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
 use crate::egress::NetworkConfig;
 use crate::identity::SandboxId;
 
@@ -26,9 +29,12 @@ pub const TEMPLATE: &str = "sandbar.template";
 
 pub const ALIAS: &str = "sandbar.alias";
 const STARTED: &str = "sandbar.started";
-const ENDS: &str = "sandbar.ends";
+/// When it is over, in milliseconds since the epoch.
+pub const ENDS: &str = "sandbar.ends";
 const ON_TIMEOUT: &str = "sandbar.on-timeout";
 const AUTO_RESUME: &str = "sandbar.auto-resume";
+const USER: &str = "sandbar.user";
+const WORKDIR: &str = "sandbar.workdir";
 const TIMEOUT: &str = "sandbar.timeout";
 const REQUEST: &str = "sandbar.request";
 const NETWORK: &str = "sandbar.network.";
@@ -79,13 +85,17 @@ pub struct Record {
     pub internet: Option<bool>,
     pub envd: String,
     pub disk_mb: u64,
+    /// Whom its commands run as when they do not say, and where. envd has it in its memory, and is told it again when
+    /// the sandbox boots without.
+    pub user: String,
+    pub workdir: Option<String>,
     pub metadata: BTreeMap<String, String>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TooLarge {
-    #[error("the metadata and network configuration are too large: they need {needed} labels and {room} are free")]
-    Metadata { needed: usize, room: usize },
+    #[error("this is too large to keep: it needs {needed} labels and {room} are free")]
+    Labels { needed: usize, room: usize },
     #[error("{0} is longer than {MOST_VALUE} bytes")]
     Value(&'static str),
 }
@@ -114,6 +124,10 @@ impl Record {
         put(ENVD, self.envd.clone())?;
         put(DISK, self.disk_mb.to_string())?;
         put(TIMEOUT, self.timeout.to_string())?;
+        put(USER, self.user.clone())?;
+        if let Some(workdir) = &self.workdir {
+            put(WORKDIR, workdir.clone())?;
+        }
         if self.auto_resume {
             put(AUTO_RESUME, "true".to_owned())?;
         }
@@ -126,43 +140,18 @@ impl Record {
         if let Some(internet) = self.internet {
             put(INTERNET, internet.to_string())?;
         }
-        let text = |empty: bool, json: serde_json::Result<String>| {
-            if empty { String::new() } else { json.unwrap_or_default() }
-        };
-        let metadata = text(self.metadata.is_empty(), serde_json::to_string(&self.metadata));
-        let network = text(self.network == NetworkConfig::default(), serde_json::to_string(&self.network));
-        let pieces: Vec<(String, &str)> = [(METADATA, &metadata), (NETWORK, &network)]
-            .into_iter()
-            .flat_map(|(key, text)| {
-                cut(text).into_iter().enumerate().map(move |(at, piece)| (format!("{key}{at:02}"), piece))
-            })
-            .collect();
-        let room = MOST_LABELS - labels.len();
-        if pieces.len() > room {
-            return Err(TooLarge::Metadata { needed: pieces.len(), room });
+        if !self.metadata.is_empty() {
+            put_json(&mut labels, METADATA, &self.metadata)?;
         }
-        labels.extend(pieces.into_iter().map(|(key, piece)| (key, piece.to_owned())));
+        if self.network != NetworkConfig::default() {
+            put_json(&mut labels, NETWORK, &self.network)?;
+        }
         Ok(labels)
     }
 
     pub fn read(labels: &Labels) -> Result<Self, Unreadable> {
         fn told<T>(labels: &Labels, key: &'static str, read: impl FnOnce(&str) -> Option<T>) -> Result<T, Unreadable> {
             labels.get(key).and_then(|value| read(value)).ok_or(Unreadable(key))
-        }
-        fn joined<T: Default + serde::de::DeserializeOwned>(
-            labels: &Labels,
-            prefix: &'static str,
-        ) -> Result<T, Unreadable> {
-            // The labels are in the order of their keys, and the pieces' numbers all have two digits.
-            let text: String = labels
-                .range(prefix.to_owned()..)
-                .take_while(|(key, _)| key.starts_with(prefix))
-                .map(|(_, piece)| piece.as_str())
-                .collect();
-            if text.is_empty() {
-                return Ok(T::default());
-            }
-            serde_json::from_str(&text).map_err(|_| Unreadable(prefix))
         }
         Ok(Self {
             id: told(labels, ID, |text| text.parse().ok())?,
@@ -174,13 +163,41 @@ impl Record {
             auto_resume: labels.contains_key(AUTO_RESUME),
             timeout: told(labels, TIMEOUT, |text| text.parse().ok())?,
             request: labels.get(REQUEST).cloned(),
-            network: joined(labels, NETWORK)?,
+            user: told(labels, USER, |text| Some(text.to_owned()))?,
+            workdir: labels.get(WORKDIR).cloned(),
+            network: get_json(labels, NETWORK)?,
             internet: labels.get(INTERNET).and_then(|text| text.parse().ok()),
             envd: told(labels, ENVD, |text| Some(text.to_owned()))?,
             disk_mb: told(labels, DISK, |text| text.parse().ok())?,
-            metadata: joined(labels, METADATA)?,
+            metadata: get_json(labels, METADATA)?,
         })
     }
+}
+
+/// Writes a value as one JSON text over as many labels as it takes: `PREFIX00`, `PREFIX01` and on.
+pub fn put_json<T: Serialize>(labels: &mut Labels, prefix: &str, value: &T) -> Result<(), TooLarge> {
+    let text = serde_json::to_string(value).unwrap_or_default();
+    let pieces = cut(&text);
+    let room = MOST_LABELS.saturating_sub(labels.len()).min(100);
+    if pieces.len() > room {
+        return Err(TooLarge::Labels { needed: pieces.len(), room });
+    }
+    labels.extend(pieces.into_iter().enumerate().map(|(at, piece)| (format!("{prefix}{at:02}"), piece.to_owned())));
+    Ok(())
+}
+
+/// Reads what [`put_json`] wrote, or the default when there is none of it.
+pub fn get_json<T: Default + DeserializeOwned>(labels: &Labels, prefix: &'static str) -> Result<T, Unreadable> {
+    // The labels are in the order of their keys, and the pieces' numbers all have two digits.
+    let text: String = labels
+        .range(prefix.to_owned()..)
+        .take_while(|(key, _)| key.starts_with(prefix))
+        .map(|(_, piece)| piece.as_str())
+        .collect();
+    if text.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_str(&text).map_err(|_| Unreadable(prefix))
 }
 
 /// Cuts a text into pieces a label can hold, never inside a character.
@@ -217,6 +234,8 @@ mod tests {
             internet: None,
             envd: "0.14.0".to_owned(),
             disk_mb: 10_240,
+            user: "user".to_owned(),
+            workdir: None,
             metadata: BTreeMap::new(),
         }
     }
@@ -235,6 +254,7 @@ mod tests {
             for flag in [true, false] {
                 there_and_back(&Record {
                     alias: Some("python".to_owned()),
+                    workdir: Some("/app".to_owned()),
                     on_timeout,
                     auto_resume: flag,
                     request: Some("f".repeat(64)),
@@ -267,7 +287,7 @@ mod tests {
     fn metadata_that_does_not_fit_is_refused_and_not_cut_short() {
         let metadata = BTreeMap::from([("k".to_owned(), "v".repeat(64 * 255))]);
         let refused = Record { metadata, ..record() }.labels("h").unwrap_err();
-        assert!(matches!(refused, TooLarge::Metadata { needed, room } if needed > room));
+        assert!(matches!(refused, TooLarge::Labels { needed, room } if needed > room));
     }
 
     #[test]
