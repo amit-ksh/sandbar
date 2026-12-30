@@ -86,3 +86,14 @@ vx node list
 # A disk comes from a public address, or from a registry the cluster keeps a credential for. This one asks for none, so
 # any does.
 openssl rand -hex 16 | vx registry-credential create "$address:5000" --username sandbar --password-stdin
+
+say "sandbar's host service"
+# This host is no machine, so it is told that nobody has its address: 404 is a service that works.
+for _ in $(seq 60); do
+  told=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://169.254.169.254/sandbar/exit || true)
+  [ "$told" != 404 ] || exit 0
+  sleep 0.5
+done
+echo "it does not answer: $told" >&2
+"$here/report.sh"
+exit 1

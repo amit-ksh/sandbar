@@ -82,7 +82,10 @@ cp target/x86_64-unknown-linux-musl/release/{sandbard,sandbar-guest,sandbar-meta
 ci/cluster.sh bin                    # virtax on this host, with sandbar's two services
 ci/gateway.sh bin                    # the gateway, and the templates base and httpbin
 ci/smoke.sh                          # E2B's released SDK, and how long each step takes
+ci/smoke.sh examples/tour.py         # a server forked while it runs, a build from cache, a sandbox for one domain
 ```
+
+[`examples/tour.py`](examples/tour.py) is the place to start. It is plain E2B code.
 
 ## Tests
 
@@ -93,6 +96,13 @@ memory whose stand-in for envd guards its token as envd does.
 namespaces of its own.
 
 `ci/e2b-tests.sh NAME PATHS` runs E2B's own SDK tests, unchanged, against a real cluster.
+
+## What was made during the hackathon
+
+Everything in this repository: the gateway, the template builder, the guest service, the host service with its metadata
+and its way out by name, and the CI that puts virtax on a fresh server and runs E2B's tests on it.
+
+What was there before and is used as it is: virtax and its Rust SDK, E2B's envd, and E2B's SDK with its tests.
 
 ## License
 

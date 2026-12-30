@@ -124,6 +124,13 @@ pub struct Config {
     never: Vec<String>,
 }
 
+impl Config {
+    /// Reads what the worker wrote. That is `null` for a service the cluster's configuration says nothing more of.
+    pub fn read(text: &str) -> serde_json::Result<Self> {
+        serde_json::from_str::<Option<Self>>(text).map(Option::unwrap_or_default)
+    }
+}
+
 pub struct World {
     never: Vec<Block>,
 }
@@ -353,6 +360,15 @@ mod tests {
         }
         assert!(world.may("1.1.1.1".parse().unwrap()));
         assert!(World::new(&Config { never: vec!["x".to_owned()] }).is_err());
+    }
+
+    #[test]
+    fn a_service_without_a_configuration_has_the_usual_one() {
+        for text in ["null", "{}"] {
+            assert!(Config::read(text).unwrap().never.is_empty(), "{text}");
+        }
+        assert_eq!(Config::read(r#"{"never":["9.9.9.9"]}"#).unwrap().never, ["9.9.9.9"]);
+        assert!(Config::read(r#"{"nevr":[]}"#).is_err());
     }
 
     /// A worker with one machine, at the loopback address, whose rules can be changed.

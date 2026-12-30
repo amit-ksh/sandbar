@@ -88,6 +88,9 @@ jobs:
       - run: ci/gateway.sh bin
       - name: Smoke
         run: ci/smoke.sh
+      - name: Tour
+        if: matrix.part == 'templates'
+        run: ci/smoke.sh examples/tour.py
       - name: E2B's tests
         run: ci/e2b-tests.sh ${{ matrix.part }} ${{ matrix.paths }}
       - name: What there is to know

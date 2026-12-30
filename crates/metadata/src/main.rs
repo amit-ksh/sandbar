@@ -56,7 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listen: IpAddr = given("--listen=").ok_or("no --listen=")?.parse()?;
     let socket = given("--worker=").ok_or("no --worker=")?;
     let config: Config = match given("--config=") {
-        Some(path) => serde_json::from_str(&std::fs::read_to_string(path)?)?,
+        Some(path) => Config::read(&std::fs::read_to_string(path)?)?,
         None => Config::default(),
     };
     let worker = Arc::new(worker::Worker::at(socket));

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# The whole way once, with E2B's released SDK, and how long each step takes.
+# Runs a script with E2B's released SDK against the gateway: the whole way once and how long each step takes, or the one
+# that is named.
+#   ci/smoke.sh [SCRIPT]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=${SANDBAR_WORK:-$HOME/sandbar-cluster}
 # shellcheck disable=SC1091
 . "$work/client.env"
-uv run -q --no-project --with e2b==2.68.1 python "$here/smoke.py"
+uv run -q --no-project --with e2b==2.68.1 python "${1:-$here/smoke.py}"
