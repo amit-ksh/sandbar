@@ -39,7 +39,7 @@ async def works(sandbox):
 
 async def one_by_one():
     """A new sandbox soon has the address of one that is gone. Were it to leave from its ports too, whoever it connects to
-    could take it for the old one, and turn it away."""
+    would take what it says for something late from the old one, and turn it away."""
     connect = "import socket; print(*socket.create_connection(('169.254.169.254', 80), 5).getsockname())"
     left = []
     for _ in range(ONE_BY_ONE):
@@ -48,10 +48,11 @@ async def one_by_one():
         left.append(tuple(said.stdout.split()))
         await sandbox.kill()
     addresses = {address for address, _ in left}
-    print(f"{ONE_BY_ONE} one after another had {len(addresses)} addresses, and left from {len(set(left))} places\n")
+    ports = [int(port) for _, port in left]
+    print(f"{ONE_BY_ONE} one after another had {len(addresses)} addresses, and left from the ports {ports}\n")
     assert len(addresses) < ONE_BY_ONE, "no address came again, so this shows nothing"
-    # Two may draw the same port once in thousands of runs.
-    assert len(set(left)) >= ONE_BY_ONE - 1, left
+    # Without ports of their own they are the same but for a few, as each has asked the metadata service a few times.
+    assert max(ports) - min(ports) > 1000, "they leave from the same ports"
 
 
 async def at_once():

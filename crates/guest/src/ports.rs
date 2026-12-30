@@ -1,9 +1,11 @@
 //! Which ports connections leave from.
 //!
 //! Linux picks the port a connection leaves from by a secret it draws once, as it boots. Machines started from one point
-//! share that secret: one that gets the address of another that has just gone also leaves from its ports. The far end may
-//! still hold the old connection then, and turns the new one away for a second, or for good. The secret cannot be drawn
-//! again, but the port is counted from the lowest there is, and that can be another in each machine.
+//! share that secret: one that gets the address of another that has just gone leaves from the very port that one did.
+//! Their clocks, which TCP puts into each packet, go on from the point's as well. So a far end that still holds the old
+//! connection is asked for a new one by packets older than those it has seen, and turns them away until the clock is
+//! past that. The secret cannot be drawn again, but ports are counted from the lowest there is, and that can be another
+//! in each machine.
 
 pub const RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
 
