@@ -1,0 +1,6 @@
+sandbar
+Copyright 2026 the sandbar authors
+
+This product is made to work with E2B's software and holds none of its source code. Its build fetches envd, which is
+Copyright E2B and licensed under the Apache License 2.0, from https://github.com/e2b-dev/infra and puts it, unchanged,
+into the image of the guest service together with its license.
