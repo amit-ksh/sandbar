@@ -44,10 +44,7 @@ make_template() {
   local template=$1 image="localhost:5000/templates/$1:1"
   shift
   docker build -q -f "$here/templates/$template.Dockerfile" -t "$image" "$here/templates" >/dev/null
-  docker save "$image" -o template.tar
-  docker run --rm --network container:sandbar-registry -v "$PWD/template.tar:/image.tar:ro" \
-    gcr.io/go-containerregistry/crane:v0.22.1 push --insecure /image.tar "$image" >/dev/null
-  rm template.tar
+  docker push -q "$image" >/dev/null
   echo "template $template: $(time "$bin/sandbard" template "$template" "$SANDBAR_REGISTRY/templates/$template:1" "$@")"
 }
 make_template base --memory-mb 512

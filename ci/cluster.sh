@@ -21,16 +21,11 @@ say() { printf '\n== %s\n' "$*"; }
 
 say "the services' images, in a registry of this host's"
 # A worker takes an image over plain HTTP from a private address, and this is one.
-docker run -d --name sandbar-registry -p "$address:5000:5000" registry:2 >/dev/null
+docker run -d --name sandbar-registry -p "127.0.0.1:5000:5000" -p "$address:5000:5000" registry:2 >/dev/null
 tag=$(cat "$bin"/{sandbar-guest,sandbar-metadata,envd} | sha256sum | cut -c1-12)
 for service in guest metadata; do
   docker build -q -f "$here/images/$service.Dockerfile" -t "localhost:5000/sandbar/$service:$tag" "$bin" >/dev/null
-done
-# Docker takes plain HTTP from localhost only, so it pushes through the registry container's own network.
-for service in guest metadata; do
-  docker save "localhost:5000/sandbar/$service:$tag" -o "$service.tar"
-  docker run --rm --network container:sandbar-registry -v "$PWD/$service.tar:/image.tar:ro" \
-    gcr.io/go-containerregistry/crane:v0.22.1 push --insecure /image.tar "localhost:5000/sandbar/$service:$tag"
+  docker push -q "localhost:5000/sandbar/$service:$tag"
 done
 
 say "ssh to this host, by which the installer works"
