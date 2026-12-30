@@ -168,8 +168,8 @@ pub async fn write(
     Err(Fault::Internal(format!("envd did not take a file: {}", answer.status())))
 }
 
-/// Puts the variables a machine's commands have on its disk, for when its memory goes: envd has them nowhere else.
-pub async fn put_variables_by(cluster: &dyn Cluster, vm: &str, token: &str) -> Result<(), Fault> {
+/// The variables a machine's commands have.
+pub async fn variables(cluster: &dyn Cluster, vm: &str, token: &str) -> Result<BTreeMap<String, String>, Fault> {
     let request = Request::get("/envs")
         .header(header::HOST, "localhost")
         .header(TOKEN, token)
@@ -179,7 +179,12 @@ pub async fn put_variables_by(cluster: &dyn Cluster, vm: &str, token: &str) -> R
     if answer.status() != StatusCode::OK {
         return Err(Fault::Unavailable(format!("envd did not say its variables: {}", answer.status())));
     }
-    let variables = read(answer).await?;
+    serde_json::from_slice(&read(answer).await?).map_err(|error| Fault::Internal(format!("envd's variables: {error}")))
+}
+
+/// Puts the variables a machine's commands have on its disk, for when its memory goes: envd has them nowhere else.
+pub async fn put_variables_by(cluster: &dyn Cluster, vm: &str, token: &str) -> Result<(), Fault> {
+    let variables = serde_json::json!(variables(cluster, vm, token).await?).to_string();
     let size = variables.len() as u64;
     in_time(write(cluster, vm, Some(token), VARIABLES, size, Body::from(variables))).await
 }

@@ -7,7 +7,7 @@ use sandbar_core::egress::Rule;
 use sandbar_core::record::TOKEN_HASH;
 use sandbar_core::{Egress, Labels, NetworkConfig, OnTimeout, Record};
 use sandbar_gateway::clock;
-use sandbar_gateway::cluster::{Fault, Phase};
+use sandbar_gateway::cluster::{Cluster, Fault, Phase};
 use sandbar_gateway::sandboxes::{New, Once, WARM};
 
 use super::{gateway, new, ready, until};
@@ -211,6 +211,87 @@ async fn a_machine_that_comes_late_for_a_sandbox_that_has_one_is_removed() {
     after.recover().await.unwrap();
     assert_eq!(cluster.machines().len(), 1);
     assert_eq!(after.get(&made.record.id).unwrap().vm.id, made.vm.id);
+}
+
+#[tokio::test]
+async fn a_change_that_comes_late_is_seen_before_the_next_one() {
+    let (cluster, sandboxes) = ready().await;
+    let id = sandboxes.create(new()).await.unwrap().record.id;
+    let vm = cluster.machine_of(id.as_str()).unwrap().id;
+    // The gateway before this one had asked for it to sleep.
+    cluster.suspend(&vm, true).await.unwrap();
+    let (sandbox, woke) = sandboxes.connect(&id, 60_000).await.unwrap();
+    assert!(woke, "it is said to run and sleeps");
+    assert_eq!(sandbox.vm.phase, Phase::Running);
+    cluster.suspend(&vm, true).await.unwrap();
+    assert!(matches!(sandboxes.pause(&id, true).await, Err(Fault::Conflict(_))));
+    assert_eq!(sandboxes.get(&id).unwrap().vm.phase, Phase::Asleep);
+    // Or to go.
+    cluster.lose(&vm);
+    assert!(matches!(sandboxes.connect(&id, 60_000).await, Err(Fault::Missing(_))));
+    assert!(sandboxes.all().is_empty());
+}
+
+#[tokio::test]
+async fn a_gateway_that_starts_waits_until_nothing_changes() {
+    let (cluster, before) = ready().await;
+    let made = before.create(new()).await.unwrap();
+    let vm = cluster.machine_of(made.record.id.as_str()).unwrap();
+    cluster.lose(&vm.id);
+    let after = gateway(&cluster);
+    let late = {
+        let cluster = cluster.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let vm = cluster.arrives(vm.labels);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            cluster.suspend(&vm, true).await.unwrap();
+        }
+    };
+    let (found, ()) = tokio::join!(after.recover(), late);
+    assert_eq!(found.unwrap(), 1);
+    assert_eq!(after.get(&made.record.id).unwrap().vm.phase, Phase::Asleep);
+}
+
+#[tokio::test]
+async fn a_boot_that_was_cut_off_is_seen_through() {
+    let (cluster, before) = ready().await;
+    let variables = |kept: &str| BTreeMap::from([("KEPT".to_owned(), kept.to_owned())]);
+    let network = NetworkConfig {
+        allow_out: Some(vec!["example.com".to_owned()]),
+        deny_out: Some(vec!["0.0.0.0/0".to_owned()]),
+        ..NetworkConfig::default()
+    };
+    let id = before.create(New { env: variables("1"), network, ..new() }).await.unwrap().record.id;
+    before.pause(&id, false).await.unwrap();
+    // The machine starts, and nobody is left to tell it who it is.
+    cluster.resume(&cluster.machine_of(id.as_str()).unwrap().id).await.unwrap();
+    assert!(cluster.envd_of(id.as_str()).env.is_empty());
+    let after = gateway(&cluster);
+    after.recover().await.unwrap();
+    let envd = cluster.envd_of(id.as_str());
+    assert_eq!(envd.token, Some(after.keyring().envd_token(&id)));
+    assert_eq!(envd.env, variables("1"));
+    assert_eq!(envd.turns.len(), 1);
+    // One that has its variables keeps them, whatever was once put by.
+    let (snapshot, _) = after.snapshot(&id, None, false).await.unwrap();
+    let copy = after.create(New { template: snapshot, env: variables("2"), ..new() }).await.unwrap().record.id;
+    gateway(&cluster).recover().await.unwrap();
+    assert_eq!(cluster.envd_of(copy.as_str()).env, variables("2"));
+}
+
+#[tokio::test]
+async fn a_kill_that_was_cut_off_is_seen_through() {
+    let (cluster, before) = ready().await;
+    let id = before.create(new()).await.unwrap().record.id;
+    let vm = cluster.machine_of(id.as_str()).unwrap().id;
+    cluster.breaks("destroy");
+    assert!(before.kill(&id).await.is_err());
+    // It has stopped and is not removed, which is how one looks that is paused without its memory.
+    cluster.suspend(&vm, false).await.unwrap();
+    let after = gateway(&cluster);
+    assert_eq!(after.recover().await.unwrap(), 0);
+    assert!(cluster.machines().is_empty());
 }
 
 #[tokio::test]

@@ -1,10 +1,10 @@
 """Kills the gateway without a warning, starts it again, and holds what there is then against what there was before.
 
-It is killed while it rests, while it makes sandboxes, and while it puts one to sleep or wakes it. The sandboxes are used
+It is killed while it rests, while it makes sandboxes, and while it pauses, wakes, boots or kills one. The sandboxes are used
 through the same objects before and after: a program that has them notices nothing but the calls that broke off. Whether
 one is left over that the gateway does not know of, it cannot say itself, so virtax is asked.
 
-    ci/smoke.sh ci/crash.py
+    ci/smoke.sh ci/crash.py [resting] [making] [changing]
 """
 
 import asyncio
@@ -12,11 +12,12 @@ import os
 import pathlib
 import re
 import signal
+import sys
 import time
 import uuid
 
 import httpx
-from e2b import AsyncSandbox, SandboxQuery, SandboxState
+from e2b import AsyncSandbox, NotFoundException, SandboxQuery, SandboxState
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORK = pathlib.Path(os.environ.get("SANDBAR_WORK") or pathlib.Path.home() / "sandbar-cluster")
@@ -188,9 +189,7 @@ async def at_rest():
     later(naps_said, await ask(naps))
     print("  one that was to sleep when its time came sleeps, and wakes when it is called")
 
-    same = await AsyncSandbox.create(
-        "base", timeout=600, metadata={**mine, "what": "keyed"}, idempotency_key=key
-    )
+    same = await AsyncSandbox.create("base", timeout=600, metadata={**mine, "what": "keyed"}, idempotency_key=key)
     assert same.sandbox_id == keyed.sandbox_id, "a request sent twice made two sandboxes"
     print("  a request sent again                     finds the sandbox it made")
 
@@ -258,44 +257,78 @@ async def while_it_makes(after_ms):
 
 
 async def while_it_changes(what, after_ms):
-    sandbox, said = await with_server()
-    if what == "wake":
-        await sandbox.pause()
+    sandbox, said = await with_server(envs={"KEPT": "a variable"})
+    await sandbox.files.write("kept.txt", "a file")
+    if what in ("wake", "boot"):
+        await sandbox.pause(mode="full" if what == "wake" else "filesystem")
 
     async def change():
         try:
-            await (sandbox.pause(retries=0) if what == "pause" else sandbox.connect(timeout=600, retries=0))
-            return "ended"
+            if what == "pause":
+                await sandbox.pause(retries=0)
+            elif what == "kill":
+                await sandbox.kill(retries=0)
+            else:
+                await sandbox.connect(timeout=600, retries=0)
         except Exception:
             return "broke off"
+        return "ended"
 
     async def crash():
         await asyncio.sleep(after_ms / 1000)
         kill_gateway()
         return await start_gateway()
 
-    how, _ = await asyncio.gather(change(), crash())
-    state = (await sandbox.get_info()).state.value
-    await insist(lambda: sandbox.connect(timeout=600))
-    later(said, await ask(sandbox))
-    # It can still be put to sleep and woken as any other.
-    await sandbox.pause()
-    await sandbox.connect(timeout=600)
-    later(said, await ask(sandbox), 2)
+    how, took = await asyncio.gather(change(), crash())
+    try:
+        state = (await sandbox.get_info(retries=0)).state.value
+    except NotFoundException:
+        state = "gone"
+    print(f"  a {what:<5} after {after_ms:>4} ms: the call {how}, and it was {state} {took:.0f} ms later", end="")
+    if what == "kill":
+        # One that is half killed must not be there as one that is paused, as nothing would ever end that.
+        assert state in ("gone", "running"), state
+    else:
+        # At the first try: whoever connects need not know that there was another gateway.
+        await sandbox.connect(timeout=600, retries=0)
+        if what == "boot":
+            assert await sandbox.files.read("kept.txt") == "a file"
+            assert (await sandbox.commands.run("echo $KEPT")).stdout == "a variable\n"
+            print(", with its files and variables", end="")
+        else:
+            later(said, await ask(sandbox))
+            # It can still be put to sleep and woken as any other.
+            await sandbox.pause(retries=0)
+            await sandbox.connect(timeout=600, retries=0)
+            later(said, await ask(sandbox), 2)
+            print(", with its memory", end="")
     await sandbox.kill()
     await settled(0)
-    print(f"  a {what:<5} after {after_ms:>4} ms: the call {how:<9}, it was {state} then, and its memory is whole")
+    print()
 
 
-async def main():
-    await at_rest()
+async def making():
     print(f"\nKilled while it makes {AT_ONCE} sandboxes, each asked for with a key of its own")
     for after_ms in (20, 80, 130, 150, 170, 190, 200, 210, 230, 250, 350, 600, 900):
         await while_it_makes(after_ms)
+
+
+async def changing():
     print("\nKilled while it changes one")
-    for what in ("pause", "wake"):
-        for after_ms in (10, 40, 90, 160):
+    for what, times in {
+        "pause": (5, 10, 20, 40, 90, 160),
+        "wake": (10, 40, 90, 160),
+        "boot": (20, 150, 400, 800),
+        "kill": (10, 40, 80, 110),
+    }.items():
+        for after_ms in times:
             await while_it_changes(what, after_ms)
+
+
+async def main():
+    parts = {"resting": at_rest, "making": making, "changing": changing}
+    for name in sys.argv[1:] or parts:
+        await parts[name]()
     disks, networks = await on_the_cluster("disk", "piece"), await on_the_cluster("network", "piece")
     print(f"\nNo machine is left. {len(disks)} disks and {len(networks)} networks without one wait for the sweep.")
 

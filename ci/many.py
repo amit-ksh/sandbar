@@ -1,6 +1,6 @@
 """Many sandboxes at once, and then as many as the server has room for.
 
-    ci/smoke.sh ci/many.py
+ci/smoke.sh ci/many.py
 """
 
 import asyncio

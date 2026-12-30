@@ -7,7 +7,10 @@
 //!   machine that nobody knows and nothing ends.
 //! * A request with an idempotency key names its sandbox by that key, so sending it again finds the sandbox it made.
 //! * What a killed gateway had asked for, the cluster may still agree on when the next one has looked already. So that
-//!   one keeps looking: a machine that comes late is taken over, or removed when its sandbox has one by then.
+//!   one looks until nothing changes any more, and before each change again. A machine that comes late is taken over, or
+//!   removed when its sandbox has one by then.
+//! * That a sandbox is to go is in the cluster before its machine stops, as one that has stopped may also be paused. A
+//!   gateway that finds it so removes it.
 //! * A deadline is in the cluster before the caller is told of it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -34,8 +37,12 @@ const TRY_AGAIN: u64 = 2_000;
 const WOKEN: u64 = 300_000;
 const FORKS_AT_ONCE: usize = 8;
 const TAKEN_AT_ONCE: usize = 32;
+/// How long nothing may have changed before a gateway that starts takes what it sees for all there is.
+const SETTLED: Duration = Duration::from_millis(250);
 /// Far longer than the cluster takes to agree on anything.
 const LATE: Duration = Duration::from_secs(600);
+/// When a sandbox ends that is being removed.
+const OVER: u64 = 0;
 const COLD_START: &str = "sandbar.cold";
 const PIECE: &str = "piece";
 
@@ -234,20 +241,19 @@ impl Sandboxes {
 
     /// Takes over what the cluster has. Called once, before anything is served.
     pub async fn recover(self: &Arc<Self>) -> Result<usize, Fault> {
-        let mut all = 0;
+        let mut looked = Instant::now();
+        self.take_over(self.cluster.vms().await?).await;
         loop {
-            match self.take_over(self.cluster.vms().await?).await {
-                0 => return Ok(all),
-                late if all > 0 => {
-                    tracing::info!(late, "sandboxes came since the look before");
-                    all += late;
-                }
-                first => all = first,
+            tokio::time::sleep(SETTLED.saturating_sub(looked.elapsed())).await;
+            looked = Instant::now();
+            match self.reconcile().await? {
+                0 => return Ok(self.all().len()),
+                late => tracing::info!(late, "what the gateway before had asked for came since the last look"),
             }
         }
     }
 
-    /// Takes over those machines of a list that are new here, and answers how many.
+    /// Takes over those machines of a list that are new here or removes them, and answers how many those were.
     async fn take_over(self: &Arc<Self>, vms: Vec<Vm>) -> usize {
         let mut there: Vec<Sandbox> = vms
             .into_iter()
@@ -266,7 +272,7 @@ impl Sandboxes {
         futures_util::stream::iter(taken).buffer_unordered(TAKEN_AT_ONCE).fold(0, async |all, one| all + one).await
     }
 
-    /// Whether it is new here, and stays.
+    /// Whether it was new here.
     async fn take(self: &Arc<Self>, sandbox: Sandbox) -> bool {
         let Sandbox { vm, record } = &sandbox;
         let id = &record.id;
@@ -287,21 +293,20 @@ impl Sandboxes {
             Ok(Some(_)) => true,
             Err(_) => match self.ended.lock().unwrap_or_else(PoisonError::into_inner).get(id) {
                 Some((ended, _)) if *ended == vm.id => return false,
-                ended => ended.is_some(),
+                ended => ended.is_some() || record.ends == OVER,
             },
         };
         if late {
-            match self.cluster.destroy(&vm.id).await {
-                Ok(()) => tracing::info!(%id, machine = vm.id, "a machine came when it was no longer asked for"),
-                Err(error) => tracing::warn!(%id, machine = vm.id, %error, "a machine that came late is left for now"),
+            let removed = self.remove(vm, record).await;
+            match &removed {
+                Ok(()) => tracing::info!(%id, machine = vm.id, "a machine nobody asks for any more is removed"),
+                Err(error) => tracing::warn!(%id, machine = vm.id, %error, "a machine nobody asks for is left for now"),
             }
-            return false;
+            return removed.is_ok();
         }
-        // One whose create was cut off may never have been given its token. Giving it again does no harm.
         if vm.phase == Phase::Running {
-            let token = self.keyring.envd_token(id);
-            match envd::greet(&*self.cluster, &vm.id, greeting(record, &token, None), WARM).await {
-                Ok(_) => {}
+            match self.introduce_again(&vm.id, record).await {
+                Ok(()) => {}
                 // It has gone since the list was made.
                 Err(Fault::Missing(_)) => return false,
                 Err(error) => tracing::warn!(%id, %error, "a sandbox taken over does not answer"),
@@ -311,43 +316,69 @@ impl Sandboxes {
         true
     }
 
+    /// Removes a machine for good. That it is to go is written down first: one that has stopped and is not yet removed
+    /// would otherwise be taken for one that is paused, and nothing ever ends those.
+    async fn remove(&self, vm: &Vm, record: &Record) -> Result<(), Fault> {
+        let over = Record { ends: OVER, ..record.clone() };
+        match self.cluster.label(&vm.id, &self.labels(&over)?).await {
+            Ok(()) => self.cluster.destroy(&vm.id).await,
+            Err(Fault::Missing(_)) => Ok(()),
+            Err(fault) => Err(fault),
+        }
+    }
+
+    /// Sees how a sandbox's machine is now, and whether that is news. Not only this gateway changes it: there are those
+    /// who run the cluster, and what a gateway that was killed had asked for. Its turn is held.
+    async fn look(&self, entry: &Entry, sandbox: &mut Sandbox) -> Result<bool, Fault> {
+        let id = &sandbox.record.id;
+        let phase = match self.cluster.vm(&sandbox.vm.id).await {
+            Ok(vm) => vm.phase,
+            Err(Fault::Missing(_)) => {
+                entry.set(None);
+                self.drop_entry(id);
+                return Err(no_sandbox(id));
+            }
+            Err(fault) => return Err(fault),
+        };
+        if phase == sandbox.vm.phase {
+            return Ok(false);
+        }
+        tracing::info!(%id, was = ?sandbox.vm.phase, is = ?phase, "a sandbox was changed by somebody else");
+        sandbox.vm.phase = phase;
+        if phase == Phase::Running {
+            if let Err(error) = self.introduce_again(&sandbox.vm.id, &sandbox.record).await {
+                tracing::warn!(%id, %error, "a sandbox that somebody else woke does not answer");
+            }
+            self.due.set(id, sandbox.record.ends);
+        }
+        entry.set(Some(sandbox.clone()));
+        Ok(true)
+    }
+
     /// Lets go of sandboxes whose machines somebody removed, sees those somebody put to sleep, and takes over those that
-    /// came late.
-    pub async fn reconcile(self: &Arc<Self>) -> Result<(), Fault> {
+    /// came late. Answers how much of all that there was.
+    pub async fn reconcile(self: &Arc<Self>) -> Result<usize, Fault> {
         let before: Vec<Arc<Entry>> =
             self.known.read().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
         let vms = self.cluster.vms().await?;
-        let there: HashMap<&str, &Vm> = vms.iter().map(|vm| (vm.id.as_str(), vm)).collect();
+        let there: HashMap<&str, Phase> = vms.iter().map(|vm| (vm.id.as_str(), vm.phase)).collect();
+        let mut news = 0;
         for entry in before {
             // One that is in the middle of a change is looked at the next time.
             let Ok(_turn) = entry.turn.try_lock() else { continue };
             let Some(mut sandbox) = entry.now() else { continue };
-            match there.get(sandbox.vm.id.as_str()) {
-                Some(vm) => {
-                    // The list may be older than a change that has just ended, so only a machine asked again tells.
-                    if vm.phase != sandbox.vm.phase
-                        && let Some(vm) = self.cluster.vms().await?.into_iter().find(|vm| vm.id == sandbox.vm.id)
-                    {
-                        let woke = vm.phase == Phase::Running && sandbox.vm.phase != Phase::Running;
-                        sandbox.vm.phase = vm.phase;
-                        if woke {
-                            self.due.set(&sandbox.record.id, sandbox.record.ends);
-                        }
-                        entry.set(Some(sandbox));
-                    }
-                }
-                None => {
-                    entry.set(None);
-                    self.drop_entry(&sandbox.record.id);
+            // The list may be older than a change that has just ended, so only a machine asked again tells.
+            if there.get(sandbox.vm.id.as_str()) != Some(&sandbox.vm.phase) {
+                match self.look(&entry, &mut sandbox).await {
+                    Ok(changed) => news += usize::from(changed),
+                    Err(Fault::Missing(_)) => news += 1,
+                    Err(fault) => return Err(fault),
                 }
             }
         }
-        let late = self.take_over(vms).await;
-        if late > 0 {
-            tracing::info!(late, "sandboxes that came late are taken over");
-        }
+        news += self.take_over(vms).await;
         self.ended.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, (_, at)| at.elapsed() < LATE);
-        Ok(())
+        Ok(news)
     }
 
     /// Ends each sandbox when its time comes, for as long as this is polled.
@@ -372,14 +403,19 @@ impl Sandboxes {
     async fn expire(&self, id: &SandboxId) {
         let Ok(entry) = self.entry(id) else { return };
         let _turn = entry.turn.lock().await;
-        let Some(sandbox) = entry.now() else { return };
+        let Some(mut sandbox) = entry.now() else { return };
         if sandbox.vm.phase != Phase::Running || sandbox.record.ends > clock::now() {
             return;
         }
-        let done = match sandbox.record.on_timeout {
-            OnTimeout::Kill => self.end(&entry, sandbox).await,
-            OnTimeout::Pause => self.rest(&entry, sandbox, true).await,
-            OnTimeout::PauseFilesystem => self.rest(&entry, sandbox, false).await,
+        let done = match self.look(&entry, &mut sandbox).await {
+            Err(Fault::Missing(_)) => return,
+            Err(fault) => Err(fault),
+            Ok(_) if sandbox.vm.phase != Phase::Running => return,
+            Ok(_) => match sandbox.record.on_timeout {
+                OnTimeout::Kill => self.end(&entry, sandbox).await,
+                OnTimeout::Pause => self.rest(&entry, sandbox, true).await,
+                OnTimeout::PauseFilesystem => self.rest(&entry, sandbox, false).await,
+            },
         };
         if let Err(error) = done {
             tracing::warn!(%id, %error, "a sandbox that is due did not end, and is tried again");
@@ -389,13 +425,12 @@ impl Sandboxes {
 
     /// Its turn is held.
     async fn end(&self, entry: &Entry, sandbox: Sandbox) -> Result<(), Fault> {
-        let (id, vm) = (sandbox.record.id.clone(), sandbox.vm.id.clone());
         // Nobody reaches it from here on, whatever the cluster takes to remove it.
         entry.set(None);
-        match self.cluster.destroy(&vm).await {
+        match self.remove(&sandbox.vm, &sandbox.record).await {
             Ok(()) => {
-                self.has_ended(&id, &vm);
-                self.drop_entry(&id);
+                self.has_ended(&sandbox.record.id, &sandbox.vm.id);
+                self.drop_entry(&sandbox.record.id);
                 Ok(())
             }
             Err(fault) => {
@@ -455,6 +490,26 @@ impl Sandboxes {
         Ok(())
     }
 
+    /// The same for a machine whose start or wake another gateway saw to, perhaps not to its end. It is told what it does
+    /// not know, and hearing the rest again does no harm.
+    async fn introduce_again(&self, vm: &str, record: &Record) -> Result<(), Fault> {
+        let token = self.keyring.envd_token(&record.id);
+        envd::greet(&*self.cluster, vm, greeting(record, &token, None), WARM).await?;
+        let mut kept = envd::variables_put_by(&*self.cluster, vm, &token).await?;
+        if !kept.is_empty() {
+            // What it has may be newer than what was put by.
+            let has = envd::variables(&*self.cluster, vm, &token).await?;
+            kept.retain(|name, _| !has.contains_key(name));
+            if !kept.is_empty() {
+                envd::greet(&*self.cluster, vm, greeting(record, &token, Some(&kept)), WARM).await?;
+            }
+        }
+        if names(record)?.is_some() {
+            self.turn(vm, record).await?;
+        }
+        Ok(())
+    }
+
     /// Has a machine send what it may reach by name to the host service, by what its record says of its network. One
     /// that starts from a point or wakes sees to it itself, before it is said to run.
     async fn turn(&self, vm: &str, record: &Record) -> Result<(), Fault> {
@@ -490,12 +545,12 @@ impl Sandboxes {
         let vm = self.cluster.spawn(spawn).await.inspect_err(|_| self.has_ended(&record.id, ""))?;
         let spawned = began.elapsed();
         if let Err(fault) = self.introduce(&vm.id, &record, env, cold).await {
-            match self.cluster.destroy(&vm.id).await {
+            match self.remove(&vm, &record).await {
                 Ok(()) => self.has_ended(&record.id, &vm.id),
                 Err(error) => {
                     tracing::warn!(id = %record.id, %error, "a sandbox that did not start is left");
                     // It is reaped like any other.
-                    self.keep(Sandbox { vm, record: Record { ends: 0, on_timeout: OnTimeout::Kill, ..record } });
+                    self.keep(Sandbox { vm, record: Record { ends: OVER, on_timeout: OnTimeout::Kill, ..record } });
                 }
             }
             return Err(fault);
@@ -607,7 +662,8 @@ impl Sandboxes {
         let (this, entry, id) = (Arc::clone(self), self.entry(id)?, id.clone());
         to_the_end(async move {
             let _turn = entry.turn.lock().await;
-            let sandbox = entry.now().ok_or_else(|| no_sandbox(&id))?;
+            let mut sandbox = entry.now().ok_or_else(|| no_sandbox(&id))?;
+            this.look(&entry, &mut sandbox).await?;
             change(this, Arc::clone(&entry), sandbox).await
         })
         .await

@@ -34,6 +34,8 @@ const BUILDER: &str = "builder";
 const SANDBOX: &str = "sandbox";
 /// How long a disk, a network or a point may be there without its machine before it is taken for left behind.
 const ORPHANED: Duration = Duration::from_secs(600);
+/// The longest a machine is waited for that is between two phases.
+const BETWEEN: Duration = Duration::from_secs(30);
 const MIB: u64 = 1024 * 1024;
 
 pub struct OnVirtax {
@@ -161,6 +163,20 @@ impl OnVirtax {
         }
     }
 
+    /// The machine once it is in the phase it is wanted in. A gateway that was killed may have left it on its way, and
+    /// until it has arrived the cluster refuses to send it anywhere else.
+    async fn settled(&self, vm: &str) -> Result<Machine, Fault> {
+        let machine = self.client.machine(vm);
+        let now = machine.get().await?;
+        if now.phase == now.wanted {
+            return Ok(now);
+        }
+        match tokio::time::timeout(BETWEEN, machine.until(now.wanted)).await {
+            Ok(arrived) => Ok(arrived?),
+            Err(_) => Err(Fault::Unavailable(format!("the machine has not become {} in time", now.wanted))),
+        }
+    }
+
     async fn clear(&self, pieces: Pieces) {
         if let Some(disk) = pieces.disk
             && let Err(error) = self.client.disk(disk.as_str()).remove().await
@@ -247,6 +263,10 @@ impl Cluster for OnVirtax {
     async fn vms(&self) -> Result<Vec<Vm>, Fault> {
         let machines = self.client.machines().list().label(OWNER, SANDBOX).await?;
         Ok(machines.into_iter().map(seen).collect())
+    }
+
+    async fn vm(&self, vm: &str) -> Result<Vm, Fault> {
+        self.settled(vm).await.map(seen)
     }
 
     async fn points(&self) -> Result<Vec<Point>, Fault> {

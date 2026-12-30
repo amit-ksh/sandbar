@@ -108,6 +108,9 @@ pub trait Cluster: Send + Sync + 'static {
     /// Every machine that is a sandbox.
     async fn vms(&self) -> Result<Vec<Vm>, Fault>;
 
+    /// One of them as it is now. One that is on its way from one phase to another is waited for.
+    async fn vm(&self, vm: &str) -> Result<Vm, Fault>;
+
     /// Every point sandbar made and keeps.
     async fn points(&self) -> Result<Vec<Point>, Fault>;
 

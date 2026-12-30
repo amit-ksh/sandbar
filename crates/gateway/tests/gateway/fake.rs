@@ -177,6 +177,10 @@ impl Cluster for Fake {
             .collect())
     }
 
+    async fn vm(&self, vm: &str) -> Result<Vm, Fault> {
+        self.with(vm, |machine| machine.vm.clone())
+    }
+
     async fn points(&self) -> Result<Vec<Point>, Fault> {
         Ok(self.state().points.values().map(|(point, _)| point.clone()).collect())
     }

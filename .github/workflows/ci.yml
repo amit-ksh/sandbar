@@ -83,14 +83,22 @@ jobs:
             sdk: python
             paths: tests/sync/template_sync tests/async/template_async
             script: examples/tour.py
-          - part: js
+          # E2B's own CI runs these one at a time, and some give a shell no more than 300 ms.
+          - part: js-life
             sdk: js
-            paths: tests/api/ tests/sandbox/
+            paths: tests/api/ tests/sandbox/*.test.ts
+            workers: 1
+          - part: js-inside
+            sdk: js
+            paths: tests/sandbox/commands/ tests/sandbox/files/ tests/sandbox/git/ tests/sandbox/pty/
+            workers: 1
           - part: js-templates
             sdk: js
             paths: tests/template/
           - part: crash
-            script: ci/crash.py
+            script: ci/crash.py resting making
+          - part: crash-changing
+            script: ci/crash.py changing
           - part: many
             script: ci/many.py
     steps:
@@ -116,6 +124,8 @@ jobs:
       - name: E2B's tests
         if: matrix.sdk
         run: ci/e2b-tests.sh ${{ matrix.sdk }} ${{ matrix.part }} ${{ matrix.paths }}
+        env:
+          WORKERS: ${{ matrix.workers || 4 }}
       - name: What there is to know
         if: always()
         run: ci/report.sh

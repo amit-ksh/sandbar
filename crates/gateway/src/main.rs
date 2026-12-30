@@ -175,8 +175,10 @@ async fn run(cluster: Arc<OnVirtax>, serve: Serve) -> Result<(), Failure> {
         loop {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(RECONCILE);
-            if let Err(error) = reconciled.reconcile().await {
-                tracing::warn!(%error, "the cluster was not compared with");
+            match reconciled.reconcile().await {
+                Ok(0) => {}
+                Ok(news) => tracing::info!(news, "the cluster was changed by somebody else"),
+                Err(error) => tracing::warn!(%error, "the cluster was not compared with"),
             }
         }
     });
