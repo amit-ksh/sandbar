@@ -270,7 +270,10 @@ impl Templates {
             let on_a_layer = kept.is_some();
             match self.machine(job, recipe, kept, parent.clone(), &labels).await {
                 // Another build made the layer anew just now, and the one that was found has gone.
-                Err(Fault::Missing(_)) if on_a_layer && tries < 3 => tries += 1,
+                Err(Fault::Missing(why)) if on_a_layer && tries < 3 => {
+                    tries += 1;
+                    tracing::info!(build = job.id, why, "a layer went while a build began on it, which looks again");
+                }
                 made => break made.map_err(at(BASE))?,
             }
         };

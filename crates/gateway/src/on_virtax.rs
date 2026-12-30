@@ -205,31 +205,8 @@ impl OnVirtax {
         }
         Err(fault)
     }
-}
 
-#[async_trait]
-impl Cluster for OnVirtax {
-    async fn vms(&self) -> Result<Vec<Vm>, Fault> {
-        let machines = self.client.machines().list().label(OWNER, SANDBOX).await?;
-        Ok(machines.into_iter().map(seen).collect())
-    }
-
-    async fn points(&self) -> Result<Vec<Point>, Fault> {
-        let points = self.client.points().list().await?;
-        Ok(points
-            .into_iter()
-            .filter(|point| point.labels.contains_key(OWNER) && matches!(point.state, virtax::PointState::Ready))
-            .map(|point| Point {
-                id: point.id.to_string(),
-                cpus: point.shape.cpus,
-                memory_mb: point.shape.memory.get() / MIB,
-                made: point.made.map_or(0, clock::millis),
-                labels: point.labels,
-            })
-            .collect())
-    }
-
-    async fn spawn(&self, spawn: Spawn) -> Result<Vm, Fault> {
+    async fn start(&self, spawn: Spawn) -> Result<Vm, Fault> {
         let of = spawn.labels.get(ID).cloned().unwrap_or_default();
         let point = self.client.points().get(spawn.point.as_str()).await?;
         let boot = point.disk("boot").ok_or_else(|| Fault::Internal("the point has no boot disk".to_owned()))?;
@@ -261,6 +238,43 @@ impl Cluster for OnVirtax {
                 machine = machine.label(key, value);
             }
             self.started(machine.wait(), pieces, &spawn.labels).await
+        }
+    }
+}
+
+#[async_trait]
+impl Cluster for OnVirtax {
+    async fn vms(&self) -> Result<Vec<Vm>, Fault> {
+        let machines = self.client.machines().list().label(OWNER, SANDBOX).await?;
+        Ok(machines.into_iter().map(seen).collect())
+    }
+
+    async fn points(&self) -> Result<Vec<Point>, Fault> {
+        let points = self.client.points().list().await?;
+        Ok(points
+            .into_iter()
+            .filter(|point| point.labels.contains_key(OWNER) && matches!(point.state, virtax::PointState::Ready))
+            .map(|point| Point {
+                id: point.id.to_string(),
+                cpus: point.shape.cpus,
+                memory_mb: point.shape.memory.get() / MIB,
+                made: point.made.map_or(0, clock::millis),
+                labels: point.labels,
+            })
+            .collect())
+    }
+
+    async fn spawn(&self, spawn: Spawn) -> Result<Vm, Fault> {
+        let point = spawn.point.clone();
+        let fault = match self.start(spawn).await {
+            Ok(vm) => return Ok(vm),
+            Err(fault) => fault,
+        };
+        // A point may go while a machine is made from it. The cluster then calls the start off, and says why in words
+        // alone, so it is asked for the point.
+        match self.client.points().get(point.as_str()).await {
+            Err(Error::Missing(_)) => Err(Fault::Missing(format!("the snapshot has gone meanwhile: {fault}"))),
+            _ => Err(fault),
         }
     }
 

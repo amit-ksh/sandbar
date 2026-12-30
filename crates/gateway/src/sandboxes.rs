@@ -441,7 +441,10 @@ impl Sandboxes {
                 // A template that was built again just now has its next build in place before the one before goes.
                 Err(Fault::Missing(why)) => match this.source(&new.template).await? {
                     now if now.id == was => Err(Fault::Missing(why)),
-                    now => this.make(&new, id, now).await,
+                    now => {
+                        tracing::info!(%id, why, "a template was built again meanwhile, and its sandbox is of the new one");
+                        this.make(&new, id, now).await
+                    }
                 },
                 made => made,
             }
