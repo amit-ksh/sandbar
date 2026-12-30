@@ -15,7 +15,7 @@ results=$(cd "$results" && pwd)
 sdk=$work/e2b
 if [ ! -d "$sdk" ]; then
   git clone -q --filter=blob:none --no-checkout https://github.com/e2b-dev/E2B "$sdk" || exit 2
-  git -C "$sdk" sparse-checkout set packages/python-sdk spec || exit 2
+  git -C "$sdk" sparse-checkout set packages/python-sdk packages/dockerfile-utils-python spec || exit 2
   git -C "$sdk" checkout -q "$E2B_SDK_COMMIT" || exit 2
 fi
 cd "$sdk/packages/python-sdk" || exit 2
