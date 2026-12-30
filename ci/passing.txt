@@ -401,3 +401,204 @@ tests.sync.template_sync.test_tags.TestTagsIntegration::test_assign_single_tag_t
 tests.sync.template_sync.test_tags.TestTagsIntegration::test_build_template_with_tags_assign_and_delete
 tests.sync.template_sync.test_tags.TestTagsIntegration::test_rejects_invalid_tag_format_missing_alias
 tests.sync.template_sync.test_tags.TestTagsIntegration::test_rejects_invalid_tag_format_missing_tag
+tests/api/info.test.ts::get sandbox info
+tests/api/kill.test.ts::kill existing sandbox
+tests/api/kill.test.ts::kill non-existing sandbox
+tests/api/list.test.ts::list paused sandboxes
+tests/api/list.test.ts::list running sandboxes
+tests/api/list.test.ts::list sandboxes
+tests/api/list.test.ts::list sandboxes started after
+tests/api/list.test.ts::list sandboxes with filter
+tests/api/list.test.ts::list sandboxes with order
+tests/api/list.test.ts::list sandboxes with template filter
+tests/api/list.test.ts::paginate iterator
+tests/api/list.test.ts::paginate paused sandboxes
+tests/api/list.test.ts::paginate running and paused sandboxes
+tests/api/list.test.ts::paginate running sandboxes
+tests/api/snapshot.test.ts::pause sandbox
+tests/api/snapshot.test.ts::resume sandbox
+tests/sandbox/commands/connect.test.ts::connect to non-existing process
+tests/sandbox/commands/connect.test.ts::connect to process
+tests/sandbox/commands/connect.test.ts::connect without retaining output
+tests/sandbox/commands/envVars.test.ts::bash command scoped env vars
+tests/sandbox/commands/envVars.test.ts::python command scoped env vars
+tests/sandbox/commands/envVars.test.ts::sandbox global env vars > sandbox global env vars
+tests/sandbox/commands/kill.test.ts::kill non-existing process
+tests/sandbox/commands/kill.test.ts::kill process
+tests/sandbox/commands/list.test.ts::list processes
+tests/sandbox/commands/run.test.ts::run
+tests/sandbox/commands/run.test.ts::run in background without retaining output
+tests/sandbox/commands/run.test.ts::run retains output by default
+tests/sandbox/commands/run.test.ts::run types non-literal retainOutput as possibly undefined
+tests/sandbox/commands/run.test.ts::run with custom shell
+tests/sandbox/commands/run.test.ts::run with empty shell
+tests/sandbox/commands/run.test.ts::run with multiline string
+tests/sandbox/commands/run.test.ts::run with non-array shell
+tests/sandbox/commands/run.test.ts::run with shell without args
+tests/sandbox/commands/run.test.ts::run with special characters
+tests/sandbox/commands/run.test.ts::run with string shell
+tests/sandbox/commands/run.test.ts::run with timeout
+tests/sandbox/commands/run.test.ts::run with too short timeout
+tests/sandbox/commands/run.test.ts::run with too short timeout iterating
+tests/sandbox/commands/run.test.ts::run without retaining output
+tests/sandbox/commands/sandboxKilledDuringRun.test.ts::killing the sandbox while a command is running throws an actionable error
+tests/sandbox/commands/sendStdin.test.ts::close stdin via command handle
+tests/sandbox/commands/sendStdin.test.ts::send Uint8Array stdin to process
+tests/sandbox/commands/sendStdin.test.ts::send empty stdin to process
+tests/sandbox/commands/sendStdin.test.ts::send multiline string to stdin
+tests/sandbox/commands/sendStdin.test.ts::send special characters to stdin
+tests/sandbox/commands/sendStdin.test.ts::send stdin to process
+tests/sandbox/commands/sendStdin.test.ts::send stdin via command handle
+tests/sandbox/commands/streamInput.test.ts::stream input reports a missing process
+tests/sandbox/commands/streamInput.test.ts::stream input respects its timeout
+tests/sandbox/commands/streamInput.test.ts::stream input to a command in order
+tests/sandbox/connect.test.ts::connect
+tests/sandbox/connect.test.ts::connect does not shorten timeout on running sandbox
+tests/sandbox/connect.test.ts::connect extends timeout on running sandbox
+tests/sandbox/connect.test.ts::connect resumes paused sandbox
+tests/sandbox/connect.test.ts::connect to non-running sandbox
+tests/sandbox/create.test.ts::MCP gateway start failure kills the created sandbox
+tests/sandbox/create.test.ts::create
+tests/sandbox/create.test.ts::metadata
+tests/sandbox/files/contentEncoding.test.ts::read file as bytes with gzip content encoding
+tests/sandbox/files/contentEncoding.test.ts::write and read file with gzip content encoding
+tests/sandbox/files/contentEncoding.test.ts::write with gzip and read without encoding
+tests/sandbox/files/contentEncoding.test.ts::writeFiles with gzip content encoding
+tests/sandbox/files/exists.test.ts::file does not exist
+tests/sandbox/files/exists.test.ts::file exists
+tests/sandbox/files/info.test.ts::get info of a directory
+tests/sandbox/files/info.test.ts::get info of a directory that does not exist
+tests/sandbox/files/info.test.ts::get info of a file
+tests/sandbox/files/info.test.ts::get info of a file that does not exist
+tests/sandbox/files/info.test.ts::get info of a symlink
+tests/sandbox/files/list.test.ts::directory entry details
+tests/sandbox/files/list.test.ts::file entry details
+tests/sandbox/files/list.test.ts::files.getInfo leaves symlinkTargetType undefined for a dangling symlink
+tests/sandbox/files/list.test.ts::files.list leaves symlinkTargetType undefined for non-symlink entries
+tests/sandbox/files/list.test.ts::files.list reports symlinkTargetType for a symlink to a directory
+tests/sandbox/files/list.test.ts::files.list reports symlinkTargetType for a symlink to a file
+tests/sandbox/files/list.test.ts::list directory
+tests/sandbox/files/list.test.ts::list directory with invalid depth
+tests/sandbox/files/list.test.ts::mixed entries (files and directories)
+tests/sandbox/files/makeDir.test.ts::make directory
+tests/sandbox/files/makeDir.test.ts::make existing directory
+tests/sandbox/files/makeDir.test.ts::make nested directory
+tests/sandbox/files/metadata.test.ts::metadata is surfaced after rename
+tests/sandbox/files/metadata.test.ts::metadata is surfaced when listing
+tests/sandbox/files/metadata.test.ts::metadata set via xattrs is surfaced in getInfo
+tests/sandbox/files/metadata.test.ts::overwriting a file clears stale metadata
+tests/sandbox/files/metadata.test.ts::rejects invalid metadata
+tests/sandbox/files/metadata.test.ts::write file with metadata
+tests/sandbox/files/metadata.test.ts::write file with metadata using octet-stream
+tests/sandbox/files/metadata.test.ts::write file without metadata
+tests/sandbox/files/metadata.test.ts::writeFiles applies metadata to every file
+tests/sandbox/files/read.test.ts::read empty file in all formats
+tests/sandbox/files/read.test.ts::read file
+tests/sandbox/files/read.test.ts::read file as stream
+tests/sandbox/files/read.test.ts::read non-existing file
+tests/sandbox/files/read.test.ts::read non-existing file as stream
+tests/sandbox/files/read.test.ts::read non-existing file catches with deprecated NotFoundError
+tests/sandbox/files/remove.test.ts::remove file
+tests/sandbox/files/remove.test.ts::remove non-existing file
+tests/sandbox/files/rename.test.ts::rename file
+tests/sandbox/files/rename.test.ts::rename non-existing file
+tests/sandbox/files/signing.test.ts::file signing > test access file with expired signing
+tests/sandbox/files/signing.test.ts::file signing > test access file with valid signing
+tests/sandbox/files/signing.test.ts::file signing > test access file with valid signing as root
+tests/sandbox/files/signing.test.ts::file signing > test command run with secured sbx
+tests/sandbox/files/signing.test.ts::file signing > test upload file with invalid signing
+tests/sandbox/files/signing.test.ts::file signing > test upload file with valid signing
+tests/sandbox/files/signing.test.ts::file signing > test upload file with valid signing as root user
+tests/sandbox/files/watch.test.ts::watch directory changes
+tests/sandbox/files/watch.test.ts::watch directory changes with entry info
+tests/sandbox/files/watch.test.ts::watch directory changes with network mounts allowed
+tests/sandbox/files/watch.test.ts::watch file
+tests/sandbox/files/watch.test.ts::watch non-existing directory
+tests/sandbox/files/watch.test.ts::watch recursive directory after nested folder addition
+tests/sandbox/files/watch.test.ts::watch recursive directory changes
+tests/sandbox/files/write.test.ts::overwrite file
+tests/sandbox/files/write.test.ts::write AsyncIterable
+tests/sandbox/files/write.test.ts::write ReadableStream with octet stream upload
+tests/sandbox/files/write.test.ts::write ReadableStream with octet stream upload and gzip
+tests/sandbox/files/write.test.ts::write file
+tests/sandbox/files/write.test.ts::write multiple files
+tests/sandbox/files/write.test.ts::write to non-existing directory
+tests/sandbox/files/write.test.ts::writeFiles creates parent directories
+tests/sandbox/files/write.test.ts::writeFiles overwrites existing files
+tests/sandbox/files/write.test.ts::writeFiles with different data types
+tests/sandbox/files/write.test.ts::writeFiles with empty array
+tests/sandbox/files/write.test.ts::writeFiles with multiple files
+tests/sandbox/fork.test.ts::fork a killed sandbox fails
+tests/sandbox/fork.test.ts::fork a sandbox
+tests/sandbox/fork.test.ts::fork a sandbox by ID with the static method
+tests/sandbox/fork.test.ts::fork a sandbox multiple times
+tests/sandbox/host.test.ts::ping server in non-running sandbox
+tests/sandbox/host.test.ts::ping server in running sandbox
+tests/sandbox/internetAccess.test.ts::internet access default > internet access default
+tests/sandbox/internetAccess.test.ts::internet access disabled > internet access disabled
+tests/sandbox/internetAccess.test.ts::internet access enabled > internet access enabled
+tests/sandbox/kill.test.ts::kill
+tests/sandbox/lifecyclePayload.test.ts::auto-pause without auto-resume requires connect to wake
+tests/sandbox/lifecyclePayload.test.ts::auto-resume wakes paused sandbox on http request
+tests/sandbox/lifecyclePayload.test.ts::filesystem-only auto-pause reboots on connect
+tests/sandbox/metrics.test.ts::sbx metrics
+tests/sandbox/metrics.test.ts::sbx metrics time range
+tests/sandbox/network.test.ts::a domain allowlist allows 8.8.8.8 by default > resolves names through 8.8.8.8
+tests/sandbox/network.test.ts::allow only 1.1.1.1 > allow specific IP with deny all traffic
+tests/sandbox/network.test.ts::allow takes precedence over deny > allow takes precedence over deny
+tests/sandbox/network.test.ts::allowPublicTraffic=false > sandbox requires traffic access token
+tests/sandbox/network.test.ts::allowPublicTraffic=true > sandbox works without token
+tests/sandbox/network.test.ts::deny all traffic using allTraffic selector > deny all traffic using allTraffic selector
+tests/sandbox/network.test.ts::deny specific IP address > deny specific IP address
+tests/sandbox/network.test.ts::dnsServers allows the listed servers instead of 8.8.8.8 > reaches 1.1.1.1 and blocks 8.8.8.8
+tests/sandbox/network.test.ts::dnsServers: [] allows no DNS server for a domain allowlist > blocks 8.8.8.8 and keeps the allowed domain reachable
+tests/sandbox/network.test.ts::httpsPorts option > public URL proxies to an HTTPS backend in the sandbox
+tests/sandbox/network.test.ts::maskRequestHost option > verify maskRequestHost modifies Host header correctly
+tests/sandbox/network.test.ts::updateNetwork applies new egress rules > denies a previously reachable IP after update
+tests/sandbox/network.test.ts::updateNetwork clears existing rules when fields are omitted > omitting fields replaces all egress rules
+tests/sandbox/network.test.ts::updateNetwork resets dnsServers when omitted > goes back to 8.8.8.8 when the field is left out
+tests/sandbox/pty/kill.test.ts::kill PTY
+tests/sandbox/pty/kill.test.ts::kill non-existing PTY
+tests/sandbox/pty/ptyConnect.test.ts::pty connect/reconnect
+tests/sandbox/pty/ptyCreate.test.ts::create PTY
+tests/sandbox/pty/resize.test.ts::resize
+tests/sandbox/pty/sendInput.test.ts::send input
+tests/sandbox/pty/streamInput.test.ts::stream input to a PTY preserves character order
+tests/sandbox/secure.test.ts::secure sandbox > test access file with signing
+tests/sandbox/secure.test.ts::secure sandbox > try to re-connect to sandbox
+tests/sandbox/snapshot-api.test.ts::create a filesystem-only snapshot
+tests/sandbox/snapshot-api.test.ts::create a named snapshot
+tests/sandbox/snapshot-api.test.ts::create a snapshot from sandbox
+tests/sandbox/snapshot-api.test.ts::create multiple sandboxes from same snapshot
+tests/sandbox/snapshot-api.test.ts::create sandbox from snapshot
+tests/sandbox/snapshot-api.test.ts::delete snapshot
+tests/sandbox/snapshot-api.test.ts::list snapshots
+tests/sandbox/snapshot-api.test.ts::list snapshots filtered by name
+tests/sandbox/snapshot-api.test.ts::list snapshots for specific sandbox
+tests/sandbox/snapshot-api.test.ts::snapshot preserves file system state
+tests/sandbox/snapshot.test.ts::filesystem-only pause reboots on resume but keeps the filesystem
+tests/sandbox/snapshot.test.ts::pause and resume a sandbox
+tests/sandbox/snapshot.test.ts::pause and resume a sandbox with completed long running process
+tests/sandbox/snapshot.test.ts::pause and resume a sandbox with file
+tests/sandbox/snapshot.test.ts::pause and resume a sandbox with http server
+tests/sandbox/snapshot.test.ts::pause and resume a sandbox with ongoing long running process
+tests/sandbox/snapshot.test.ts::pause and resume with env vars > pause and resume a sandbox with env vars
+tests/sandbox/timeout.test.ts::get sandbox timeout
+tests/sandbox/timeout.test.ts::shorten then lengthen timeout
+tests/sandbox/timeout.test.ts::shorten timeout
+tests/template/backgroundBuild.test.ts::build template in background
+tests/template/build.test.ts::build template
+tests/template/build.test.ts::build template from base template
+tests/template/build.test.ts::build template with resolveSymlinks
+tests/template/build.test.ts::build template with symlinks
+tests/template/exists.test.ts::check if base template name exists
+tests/template/exists.test.ts::check non existing name
+tests/template/methods/makeSymlink.test.ts::make symlink
+tests/template/methods/makeSymlink.test.ts::make symlink (force)
+tests/template/methods/runCmd.test.ts::run command
+tests/template/methods/runCmd.test.ts::run command as a different user
+tests/template/methods/runCmd.test.ts::run command as user that does not exist
+tests/template/tags.test.ts::assign single tag to existing template
+tests/template/tags.test.ts::build template with tags, assign and delete
+tests/template/tags.test.ts::rejects invalid tag format - missing alias
+tests/template/tags.test.ts::rejects invalid tag format - missing tag

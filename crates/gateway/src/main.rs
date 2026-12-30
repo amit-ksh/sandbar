@@ -170,8 +170,11 @@ async fn run(cluster: Arc<OnVirtax>, serve: Serve) -> Result<(), Failure> {
     tasks.spawn(proxy.tidy());
     let reconciled = Arc::clone(&sandboxes);
     tasks.spawn(async move {
+        // Often at first: what the gateway before this one had asked for may still come.
+        let mut wait = Duration::from_secs(1);
         loop {
-            tokio::time::sleep(RECONCILE).await;
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(RECONCILE);
             if let Err(error) = reconciled.reconcile().await {
                 tracing::warn!(%error, "the cluster was not compared with");
             }

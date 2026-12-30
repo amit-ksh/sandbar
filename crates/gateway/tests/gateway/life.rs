@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use sandbar_core::egress::Rule;
-use sandbar_core::{Egress, NetworkConfig, OnTimeout, Record};
+use sandbar_core::record::TOKEN_HASH;
+use sandbar_core::{Egress, Labels, NetworkConfig, OnTimeout, Record};
 use sandbar_gateway::clock;
 use sandbar_gateway::cluster::{Fault, Phase};
-use sandbar_gateway::sandboxes::{New, Once};
+use sandbar_gateway::sandboxes::{New, Once, WARM};
 
 use super::{gateway, new, ready, until};
 
@@ -158,6 +159,122 @@ async fn a_gateway_that_starts_again_takes_all_over() {
     assert_eq!(after.get(&asleep).unwrap().vm.phase, Phase::Asleep);
     assert_eq!(after.keyring().envd_token(&kept.id), before.keyring().envd_token(&kept.id));
     until("the one that is due is gone", || cluster.machine_of(due.as_str()).is_none()).await;
+}
+
+/// What the cluster is told of a sandbox made this many milliseconds before another.
+fn before_it(labels: &Labels, by: u64) -> Labels {
+    let record = Record::read(labels).unwrap();
+    Record { started: record.started - by, ..record }.labels(&labels[TOKEN_HASH]).unwrap()
+}
+
+#[tokio::test]
+async fn a_machine_that_comes_late_is_taken_over() {
+    let (cluster, before) = ready().await;
+    let short = before.create(New { timeout: 700, ..new() }).await.unwrap().vm;
+    let long = before.create(new()).await.unwrap().vm;
+    for vm in [&short, &long] {
+        cluster.lose(&vm.id);
+    }
+    let after = gateway(&cluster);
+    assert_eq!(after.recover().await.unwrap(), 0);
+    cluster.arrives(short.labels.clone());
+    cluster.arrives(long.labels);
+    after.reconcile().await.unwrap();
+    assert_eq!(after.all().len(), 2);
+    // It has its token, and ends in its time.
+    let record = Record::read(&short.labels).unwrap();
+    assert_eq!(cluster.envd_of(record.id.as_str()).token, Some(after.keyring().envd_token(&record.id)));
+    until("the short one is gone", || cluster.machines().len() == 1).await;
+}
+
+#[tokio::test]
+async fn a_machine_that_comes_late_for_a_sandbox_that_has_one_is_removed() {
+    let (cluster, sandboxes) = ready().await;
+    let made = sandboxes.create(new()).await.unwrap();
+    let late = before_it(&made.vm.labels, 300);
+    cluster.arrives(late.clone());
+    sandboxes.reconcile().await.unwrap();
+    assert_eq!(cluster.machines().len(), 1);
+    assert_eq!(cluster.machine_of(made.record.id.as_str()).unwrap().id, made.vm.id);
+    // Nor does one bring a sandbox back that was killed.
+    sandboxes.kill(&made.record.id).await.unwrap();
+    cluster.arrives(late.clone());
+    sandboxes.reconcile().await.unwrap();
+    assert!(cluster.machines().is_empty());
+    assert!(sandboxes.all().is_empty());
+    // A gateway that finds both keeps the one its caller was told of, in whatever order they come.
+    let made = sandboxes.create(new()).await.unwrap();
+    for by in 1..5 {
+        cluster.arrives(before_it(&made.vm.labels, by));
+    }
+    let after = gateway(&cluster);
+    after.recover().await.unwrap();
+    assert_eq!(cluster.machines().len(), 1);
+    assert_eq!(after.get(&made.record.id).unwrap().vm.id, made.vm.id);
+}
+
+#[tokio::test]
+async fn looking_for_late_machines_harms_none_that_is_being_made() {
+    let (cluster, sandboxes) = ready().await;
+    let looking = tokio::spawn({
+        let sandboxes = sandboxes.clone();
+        async move {
+            loop {
+                sandboxes.reconcile().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let lives = (0..60).map(|number| {
+        let sandboxes = sandboxes.clone();
+        tokio::spawn(async move {
+            let once = Once { key: format!("order-{number}"), request: "x".to_owned() };
+            let asked = New { once: (number % 2 == 0).then_some(once), ..new() };
+            let made = sandboxes.create(asked).await.unwrap().record.id;
+            let forks = sandboxes.fork(&made, 2, 60_000).await.unwrap();
+            if number % 3 == 0 {
+                sandboxes.kill(&made).await.unwrap();
+            }
+            forks
+                .into_iter()
+                .map(|fork| fork.unwrap().record.id)
+                .chain((number % 3 != 0).then_some(made))
+                .collect::<Vec<_>>()
+        })
+    });
+    let mut left = Vec::new();
+    for life in lives.collect::<Vec<_>>() {
+        left.extend(life.await.unwrap());
+    }
+    looking.abort();
+    assert_eq!(left.len(), 160);
+    assert_eq!(cluster.machines().len(), 160);
+    assert_eq!(sandboxes.all().len(), 160);
+    for id in left {
+        assert_eq!(sandboxes.get(&id).unwrap().vm.id, cluster.machine_of(id.as_str()).unwrap().id);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sandboxes_that_hang_do_not_hold_a_gateway_up_one_after_the_other() {
+    let (cluster, before) = ready().await;
+    let mut ids = Vec::new();
+    for _ in 0..20 {
+        let made = before.create(new()).await.unwrap();
+        cluster.hang(&made.vm.id);
+        ids.push(made.record.id);
+    }
+    let answers = before.create(new()).await.unwrap().record.id;
+    let after = gateway(&cluster);
+    let began = tokio::time::Instant::now();
+    assert_eq!(after.recover().await.unwrap(), 21);
+    assert!(began.elapsed() < WARM * 2, "it took {:?}", began.elapsed());
+    // They are there all the same, and can be ended.
+    ids.push(answers);
+    for id in &ids {
+        after.kill(id).await.unwrap();
+    }
+    assert!(cluster.machines().is_empty());
 }
 
 #[tokio::test]

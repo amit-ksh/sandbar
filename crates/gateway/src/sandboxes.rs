@@ -6,6 +6,8 @@
 //! * A change runs to its end though its caller hangs up. A caller that gave up a create would otherwise leave a
 //!   machine that nobody knows and nothing ends.
 //! * A request with an idempotency key names its sandbox by that key, so sending it again finds the sandbox it made.
+//! * What a killed gateway had asked for, the cluster may still agree on when the next one has looked already. So that
+//!   one keeps looking: a machine that comes late is taken over, or removed when its sandbox has one by then.
 //! * A deadline is in the cluster before the caller is told of it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -31,6 +33,9 @@ const TRY_AGAIN: u64 = 2_000;
 /// The least a sandbox runs for once traffic has woken it.
 const WOKEN: u64 = 300_000;
 const FORKS_AT_ONCE: usize = 8;
+const TAKEN_AT_ONCE: usize = 32;
+/// Far longer than the cluster takes to agree on anything.
+const LATE: Duration = Duration::from_secs(600);
 const COLD_START: &str = "sandbar.cold";
 const PIECE: &str = "piece";
 
@@ -61,11 +66,6 @@ pub struct Once {
 pub struct Sandbox {
     pub vm: Vm,
     pub record: Record,
-}
-
-enum Made {
-    Before(Box<Sandbox>),
-    Not(Making),
 }
 
 struct Entry {
@@ -112,8 +112,10 @@ pub struct Sandboxes {
     cluster: Arc<dyn Cluster>,
     keyring: Keyring,
     known: RwLock<HashMap<SandboxId, Arc<Entry>>>,
-    /// Those being made now for a request with an idempotency key.
+    /// Those being made or taken over now.
     making: Mutex<HashSet<SandboxId>>,
+    /// Those that ended a short time ago, with their machines.
+    ended: Mutex<HashMap<SandboxId, (String, Instant)>>,
     due: Due,
 }
 
@@ -173,7 +175,14 @@ pub fn told<'a>(point: &'a Point, key: &str) -> &'a str {
 
 impl Sandboxes {
     pub fn new(cluster: Arc<dyn Cluster>, keyring: Keyring) -> Arc<Self> {
-        Arc::new(Self { cluster, keyring, known: RwLock::default(), making: Mutex::default(), due: Due::default() })
+        Arc::new(Self {
+            cluster,
+            keyring,
+            known: RwLock::default(),
+            making: Mutex::default(),
+            ended: Mutex::default(),
+            due: Due::default(),
+        })
     }
 
     #[must_use]
@@ -195,6 +204,17 @@ impl Sandboxes {
         }
     }
 
+    /// None while somebody else holds the id.
+    fn hold(self: &Arc<Self>, id: &SandboxId) -> Option<Making> {
+        let free = self.making.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone());
+        free.then(|| Making(Arc::clone(self), id.clone()))
+    }
+
+    fn has_ended(&self, id: &SandboxId, vm: &str) {
+        let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        ended.insert(id.clone(), (vm.to_owned(), Instant::now()));
+    }
+
     fn drop_entry(&self, id: &SandboxId) {
         self.known.write().unwrap_or_else(PoisonError::into_inner).remove(id);
     }
@@ -213,38 +233,92 @@ impl Sandboxes {
     }
 
     /// Takes over what the cluster has. Called once, before anything is served.
-    pub async fn recover(&self) -> Result<usize, Fault> {
-        let mut found = 0;
-        for vm in self.cluster.vms().await? {
-            match Record::read(&vm.labels) {
-                Ok(record) => {
-                    // One whose create was cut off may never have been given its token. Giving it again does no harm.
-                    if vm.phase == Phase::Running {
-                        let token = self.keyring.envd_token(&record.id);
-                        let greeting = greeting(&record, &token, None);
-                        if let Err(error) = envd::greet(&*self.cluster, &vm.id, greeting, WARM).await {
-                            tracing::warn!(id = %record.id, %error, "a sandbox taken over does not answer");
-                        }
-                    }
-                    self.keep(Sandbox { vm, record });
-                    found += 1;
-                }
-                Err(error) => tracing::warn!(machine = vm.id, %error, "a machine is left alone"),
+    pub async fn recover(self: &Arc<Self>) -> Result<usize, Fault> {
+        let mut all = 0;
+        loop {
+            match self.take_over(self.cluster.vms().await?).await {
+                0 => return Ok(all),
+                more => all += more,
             }
         }
-        Ok(found)
     }
 
-    /// Lets go of sandboxes whose machines somebody removed, and sees those somebody put to sleep.
-    pub async fn reconcile(&self) -> Result<(), Fault> {
+    /// Takes over those machines of a list that are new here, and answers how many.
+    async fn take_over(self: &Arc<Self>, vms: Vec<Vm>) -> usize {
+        let mut there: Vec<Sandbox> = vms
+            .into_iter()
+            .filter_map(|vm| match Record::read(&vm.labels) {
+                Ok(record) => Some(Sandbox { vm, record }),
+                Err(error) => {
+                    tracing::warn!(machine = vm.id, %error, "a machine is left alone");
+                    None
+                }
+            })
+            .collect();
+        // Of two with one id, the one made later is the one its caller was told of.
+        there.sort_by_key(|sandbox| std::cmp::Reverse(sandbox.record.started));
+        let taken = there.into_iter().map(|sandbox| async { usize::from(self.take(sandbox).await) });
+        // At once: when a gateway starts, nobody is served until the slowest of them has answered.
+        futures_util::stream::iter(taken).buffer_unordered(TAKEN_AT_ONCE).fold(0, async |all, one| all + one).await
+    }
+
+    /// Whether it is new here, and stays.
+    async fn take(self: &Arc<Self>, sandbox: Sandbox) -> bool {
+        let Sandbox { vm, record } = &sandbox;
+        let id = &record.id;
+        let its_own = |entry: Arc<Entry>| entry.now().is_some_and(|now| now.vm.id == vm.id);
+        if self.entry(id).is_ok_and(its_own) {
+            return false;
+        }
+        // One that is being made has its machine before it is known here, and is looked at the next time.
+        let Some(_making) = self.hold(id) else { return false };
+        let late = match self.entry(id).map(|entry| entry.now()) {
+            // It is ending.
+            Ok(None) => return false,
+            Ok(Some(now)) if now.vm.id == vm.id => return false,
+            Ok(Some(now)) if now.record.started < record.started => {
+                tracing::warn!(%id, machine = vm.id, "a sandbox has a second machine, which is left alone");
+                return false;
+            }
+            Ok(Some(_)) => true,
+            Err(_) => match self.ended.lock().unwrap_or_else(PoisonError::into_inner).get(id) {
+                Some((ended, _)) if *ended == vm.id => return false,
+                ended => ended.is_some(),
+            },
+        };
+        if late {
+            match self.cluster.destroy(&vm.id).await {
+                Ok(()) => tracing::info!(%id, machine = vm.id, "a machine came when it was no longer asked for"),
+                Err(error) => tracing::warn!(%id, machine = vm.id, %error, "a machine that came late is left for now"),
+            }
+            return false;
+        }
+        // One whose create was cut off may never have been given its token. Giving it again does no harm.
+        if vm.phase == Phase::Running {
+            let token = self.keyring.envd_token(id);
+            match envd::greet(&*self.cluster, &vm.id, greeting(record, &token, None), WARM).await {
+                Ok(_) => {}
+                // It has gone since the list was made.
+                Err(Fault::Missing(_)) => return false,
+                Err(error) => tracing::warn!(%id, %error, "a sandbox taken over does not answer"),
+            }
+        }
+        self.keep(sandbox);
+        true
+    }
+
+    /// Lets go of sandboxes whose machines somebody removed, sees those somebody put to sleep, and takes over those that
+    /// came late.
+    pub async fn reconcile(self: &Arc<Self>) -> Result<(), Fault> {
         let before: Vec<Arc<Entry>> =
             self.known.read().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
-        let there: HashMap<String, Vm> = self.cluster.vms().await?.into_iter().map(|vm| (vm.id.clone(), vm)).collect();
+        let vms = self.cluster.vms().await?;
+        let there: HashMap<&str, &Vm> = vms.iter().map(|vm| (vm.id.as_str(), vm)).collect();
         for entry in before {
             // One that is in the middle of a change is looked at the next time.
             let Ok(_turn) = entry.turn.try_lock() else { continue };
             let Some(mut sandbox) = entry.now() else { continue };
-            match there.get(&sandbox.vm.id) {
+            match there.get(sandbox.vm.id.as_str()) {
                 Some(vm) => {
                     // The list may be older than a change that has just ended, so only a machine asked again tells.
                     if vm.phase != sandbox.vm.phase
@@ -264,6 +338,11 @@ impl Sandboxes {
                 }
             }
         }
+        let late = self.take_over(vms).await;
+        if late > 0 {
+            tracing::info!(late, "sandboxes that came late are taken over");
+        }
+        self.ended.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, (_, at)| at.elapsed() < LATE);
         Ok(())
     }
 
@@ -311,6 +390,7 @@ impl Sandboxes {
         entry.set(None);
         match self.cluster.destroy(&vm).await {
             Ok(()) => {
+                self.has_ended(&id, &vm);
                 self.drop_entry(&id);
                 Ok(())
             }
@@ -394,7 +474,8 @@ impl Sandboxes {
         }
     }
 
-    /// Starts a machine and gives it its identity. Until envd has its own token nobody else is told of it.
+    /// Starts a machine and gives it its identity. Until envd has its own token nobody else is told of it. Its id is
+    /// held.
     async fn start(
         &self,
         spawn: Spawn,
@@ -402,13 +483,16 @@ impl Sandboxes {
         env: Option<&BTreeMap<String, String>>,
     ) -> Result<Sandbox, Fault> {
         let (cold, began) = (spawn.cold, Instant::now());
-        let vm = self.cluster.spawn(spawn).await?;
+        let vm = self.cluster.spawn(spawn).await.inspect_err(|_| self.has_ended(&record.id, ""))?;
         let spawned = began.elapsed();
         if let Err(fault) = self.introduce(&vm.id, &record, env, cold).await {
-            if let Err(error) = self.cluster.destroy(&vm.id).await {
-                tracing::warn!(id = %record.id, %error, "a sandbox that did not start is left");
-                // It is reaped like any other.
-                self.keep(Sandbox { vm, record: Record { ends: 0, on_timeout: OnTimeout::Kill, ..record } });
+            match self.cluster.destroy(&vm.id).await {
+                Ok(()) => self.has_ended(&record.id, &vm.id),
+                Err(error) => {
+                    tracing::warn!(id = %record.id, %error, "a sandbox that did not start is left");
+                    // It is reaped like any other.
+                    self.keep(Sandbox { vm, record: Record { ends: 0, on_timeout: OnTimeout::Kill, ..record } });
+                }
             }
             return Err(fault);
         }
@@ -425,16 +509,15 @@ impl Sandboxes {
             // A request sent again finds its sandbox even when the template has gone meanwhile.
             let source = this.source(&new.template).await;
             let id = new.once.as_ref().map_or_else(SandboxId::random, |once| this.keyring.id_for(&once.key));
-            let _making = match &new.once {
-                Some(once) => {
-                    let env = source.as_ref().map_or_else(|_| Ok(new.env.clone()), |point| variables(point, &new))?;
-                    match this.made_before(&id, once, &env).await? {
-                        Made::Before(sandbox) => return Ok(*sandbox),
-                        Made::Not(making) => Some(making),
-                    }
+            let _making = this.hold(&id).ok_or_else(|| {
+                Fault::InProgress("a request with this idempotency key is in progress".to_owned())
+            })?;
+            if let Some(once) = &new.once {
+                let env = source.as_ref().map_or_else(|_| Ok(new.env.clone()), |point| variables(point, &new))?;
+                if let Some(sandbox) = this.made_before(&id, once, &env).await? {
+                    return Ok(sandbox);
                 }
-                None => None,
-            };
+            }
             let source = source?;
             let was = source.id.clone();
             match this.make(&new, id.clone(), source).await {
@@ -489,16 +572,12 @@ impl Sandboxes {
     }
 
     async fn made_before(
-        self: &Arc<Self>,
+        &self,
         id: &SandboxId,
         once: &Once,
         env: &BTreeMap<String, String>,
-    ) -> Result<Made, Fault> {
-        if !self.making.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone()) {
-            return Err(Fault::InProgress("a request with this idempotency key is in progress".to_owned()));
-        }
-        let making = Making(Arc::clone(self), id.clone());
-        let Ok(sandbox) = self.get(id) else { return Ok(Made::Not(making)) };
+    ) -> Result<Option<Sandbox>, Fault> {
+        let Ok(sandbox) = self.get(id) else { return Ok(None) };
         if !sandbox.record.request.as_ref().is_some_and(|request| same(request, &once.request)) {
             return Err(Fault::Mismatch("another request had this idempotency key".to_owned()));
         }
@@ -508,7 +587,7 @@ impl Sandboxes {
             let greeting = greeting(&sandbox.record, &token, Some(env));
             envd::greet(&*self.cluster, &sandbox.vm.id, greeting, WARM).await?;
         }
-        Ok(Made::Before(Box::new(sandbox)))
+        Ok(Some(sandbox))
     }
 
     /// Has the turn of a sandbox, runs the change, and gives it the sandbox as it is by then.
@@ -678,6 +757,7 @@ impl Sandboxes {
                     };
                     let (this, point, egress) = (&this, point.clone(), source.vm.egress.clone());
                     async move {
+                        let _making = this.hold(&record.id);
                         let labels = this.labels(&record)?;
                         this.start(Spawn { point, cold: false, size: None, labels, egress }, record, None).await
                     }

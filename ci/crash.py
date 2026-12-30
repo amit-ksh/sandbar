@@ -1,7 +1,8 @@
 """Kills the gateway without a warning, starts it again, and holds what there is then against what there was before.
 
 It is killed while it rests, while it makes sandboxes, and while it puts one to sleep or wakes it. The sandboxes are used
-through the same objects before and after: a program that has them notices nothing but the calls that broke off.
+through the same objects before and after: a program that has them notices nothing but the calls that broke off. Whether
+one is left over that the gateway does not know of, it cannot say itself, so virtax is asked.
 
     ci/smoke.sh ci/crash.py
 """
@@ -10,6 +11,7 @@ import asyncio
 import json
 import os
 import pathlib
+import re
 import signal
 import time
 import uuid
@@ -77,6 +79,26 @@ async def listed(**metadata):
             assert info.sandbox_id not in found, "one sandbox is listed twice"
             found[info.sandbox_id] = info
     return found
+
+
+async def on_the_cluster(what="machine", owner="sandbox"):
+    """What virtax has, whatever the gateway says."""
+    listing = f'. "{WORK}/cluster.env" && vx {what} list --label sandbar.owner={owner}'
+    asked = await asyncio.create_subprocess_exec("bash", "-c", listing, stdout=asyncio.subprocess.PIPE)
+    told, _ = await asked.communicate()
+    assert asked.returncode == 0
+    return re.findall(r"^[a-z]+_[0-9a-f]{8,}", told.decode(), re.MULTILINE)
+
+
+async def settled(count):
+    """Answers how many machines there are now, and waits until there are as many as there should be."""
+    now = len(await on_the_cluster())
+
+    async def right():
+        return len(await on_the_cluster()) == count
+
+    await until(f"{count} machines on the cluster, of {now}", right)
+    return now
 
 
 async def until(what, holds, within=20):
@@ -171,8 +193,10 @@ async def at_rest():
     for sandbox_id, info in after.items():
         assert info.metadata == before[sandbox_id].metadata
         assert info.started_at == before[sandbox_id].started_at
+    await settled(len(after))
     await asyncio.gather(*(AsyncSandbox.kill(sandbox_id) for sandbox_id in after))
     assert not await listed(**mine)
+    await settled(0)
 
 
 async def insist(what, within=60):
@@ -218,10 +242,12 @@ async def while_it_makes(after_ms):
     assert there == ids, f"asked for {len(ids)} and there are {len(there)}"
     said = await asyncio.gather(*(sandbox.commands.run("echo $NUMBER") for sandbox, _ in made))
     assert [one.stdout for one in said] == [f"{number}\n" for number in range(AT_ONCE)], said
+    machines = await settled(AT_ONCE)
     await asyncio.gather(*(sandbox.kill() for sandbox, _ in made))
+    await settled(0)
     print(
-        f"  after {after_ms:>4} ms: {broke} of {AT_ONCE} calls broke off, "
-        f"{len(there)} sandboxes in the end; it answers after {took:.0f} ms"
+        f"  after {after_ms:>4} ms: {broke} of {AT_ONCE} calls broke off and were sent again, {len(there)} sandboxes "
+        f"on {AT_ONCE} machines, {machines - AT_ONCE} more came late and went; it answers after {took:.0f} ms"
     )
 
 
@@ -251,18 +277,21 @@ async def while_it_changes(what, after_ms):
     await sandbox.connect(timeout=600)
     later(said, await ask(sandbox), 2)
     await sandbox.kill()
+    await settled(0)
     print(f"  a {what:<5} after {after_ms:>4} ms: the call {how:<9}, it was {state} then, and its memory is whole")
 
 
 async def main():
     await at_rest()
     print(f"\nKilled while it makes {AT_ONCE} sandboxes, each asked for with a key of its own")
-    for after_ms in (20, 60, 120, 200, 300, 450):
+    for after_ms in (20, 80, 150, 200, 250, 350, 600, 900):
         await while_it_makes(after_ms)
     print("\nKilled while it changes one")
     for what in ("pause", "wake"):
         for after_ms in (10, 40, 90, 160):
             await while_it_changes(what, after_ms)
+    disks, networks = await on_the_cluster("disk", "piece"), await on_the_cluster("network", "piece")
+    print(f"\nNo machine is left. {len(disks)} disks and {len(networks)} networks without one wait for the sweep.")
 
 
 asyncio.run(main())

@@ -59,6 +59,7 @@ jobs:
 
   # Each part has a virtax cluster of its own, on a server of its own.
   virtax:
+    name: virtax (${{ matrix.part }})
     needs: build
     runs-on: ubuntu-26.04
     timeout-minutes: 40
@@ -127,6 +128,7 @@ jobs:
 
   # Many of E2B's tests answer themselves. Those pass here too, and are not counted.
   nowhere:
+    name: nowhere (${{ matrix.sdk }})
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     strategy:

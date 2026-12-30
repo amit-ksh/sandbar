@@ -69,6 +69,8 @@ struct State {
     booted: u32,
     /// Calls that fail the next time they are made.
     broken: Vec<&'static str>,
+    /// Machines nothing answers in.
+    hung: Vec<String>,
 }
 
 #[derive(Default)]
@@ -124,6 +126,16 @@ impl Fake {
 
     pub fn point_count(&self) -> usize {
         self.state().points.len()
+    }
+
+    /// A machine comes that a gateway asked for before it was killed.
+    pub fn arrives(&self, labels: Labels) -> String {
+        self.add(labels, Egress::Everything, Envd::default(), (2, 512)).id
+    }
+
+    /// Nothing in a machine answers from here on.
+    pub fn hang(&self, vm: &str) {
+        self.state().hung.push(vm.to_owned());
     }
 
     /// Somebody else removes a machine.
@@ -261,6 +273,9 @@ impl Cluster for Fake {
     async fn dial(&self, vm: &str, to: &To, port: u16) -> Result<Box<dyn Io>, Fault> {
         self.check("dial")?;
         self.state().dialed += 1;
+        if self.state().hung.iter().any(|hung| hung == vm) {
+            std::future::pending::<()>().await;
+        }
         let (now, envd, runs) = self.with(vm, |machine| {
             (machine.vm.clone(), machine.envd.clone(), machine.runs.as_ref().map(watch::Sender::subscribe))
         })?;
