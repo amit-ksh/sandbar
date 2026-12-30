@@ -1,4 +1,4 @@
-//! Commands run in a machine through envd, for building templates. envd speaks Connect: the answer is a stream of
+//! Commands run in a machine through envd. envd speaks Connect: the answer is a stream of
 //! messages, each behind a byte of flags and four of length.
 
 use std::collections::BTreeMap;
@@ -27,6 +27,8 @@ pub struct Command<'a> {
     pub user: &'a str,
     pub workdir: Option<&'a str>,
     pub env: &'a BTreeMap<String, String>,
+    /// envd's own, of a sandbox. The machine a template is built in has none.
+    pub token: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,13 +111,15 @@ pub async fn start(cluster: &dyn Cluster, vm: &str, command: &Command<'_>) -> Re
     body.push(0);
     body.extend(length.to_be_bytes());
     body.extend(text.as_bytes());
-    let request = Request::post("/process.Process/Start")
+    let mut request = Request::post("/process.Process/Start")
         .header(header::HOST, "localhost")
         .header(header::CONTENT_TYPE, "application/connect+json")
         .header("connect-protocol-version", "1")
-        .header(header::AUTHORIZATION, format!("Basic {}", STANDARD.encode(format!("{}:", command.user))))
-        .body(Body::from(body))
-        .map_err(|error| Fault::Internal(error.to_string()))?;
+        .header(header::AUTHORIZATION, format!("Basic {}", STANDARD.encode(format!("{}:", command.user))));
+    if let Some(token) = command.token {
+        request = request.header(envd::TOKEN, token);
+    }
+    let request = request.body(Body::from(body)).map_err(|error| Fault::Internal(error.to_string()))?;
     let answer = envd::ask(cluster, vm, request).await?;
     if answer.status() == StatusCode::OK {
         return Ok(Running { body: answer.into_body(), read: Vec::new() });
@@ -124,6 +128,20 @@ pub async fn start(cluster: &dyn Cluster, vm: &str, command: &Command<'_>) -> Re
     let why = Limited::new(answer.into_body(), 65_536).collect().await.map(http_body_util::Collected::to_bytes);
     let why = why.map(|why| String::from_utf8_lossy(&why).into_owned()).unwrap_or_default();
     Err(Fault::Internal(format!("envd did not start the command: {status} {why}")))
+}
+
+/// Runs a command to its end, which has to be a good one.
+pub async fn finish(cluster: &dyn Cluster, vm: &str, command: &Command<'_>) -> Result<(), Fault> {
+    let mut running = start(cluster, vm, command).await?;
+    let mut said = String::new();
+    loop {
+        match running.next().await? {
+            Event::Output { text, .. } if said.len() < 4_096 => said.push_str(&text),
+            Event::Output { .. } => {}
+            Event::Ended { code: 0, .. } => return Ok(()),
+            Event::Ended { status, .. } => return Err(Fault::Internal(format!("{status}: {}", said.trim()))),
+        }
+    }
 }
 
 impl Running {

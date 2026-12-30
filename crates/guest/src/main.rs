@@ -6,9 +6,12 @@
 //!
 //! `sandbar-guest hold` is the machine's own command. It does nothing and stays, as a machine whose command ends would
 //! not. `sandbar-guest listens PORT` says whether something here listens on a port, in an image without a tool for it.
+//! `sandbar-guest turns TEXT` takes on what is to go out by the host service from now on, once that knows it too.
 
 #[cfg_attr(not(unix), allow(dead_code))]
 mod account;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod turn;
 
 #[cfg(unix)]
 mod service {
@@ -21,6 +24,10 @@ mod service {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
+    use rustix::net::netlink::{NETFILTER, SocketAddrNetlink};
+    use rustix::net::sockopt::{Timeout, set_socket_timeout};
+    use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, bind, recv, sendto, socket_with};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpStream, UnixListener};
     use tokio::process::Command;
     use tokio::signal::unix::{SignalKind, signal};
@@ -29,6 +36,7 @@ mod service {
     use tonic::{Request, Response, Status};
 
     use crate::account;
+    use crate::turn::{Turns, say, way_out};
     use proto::guest_server::{Guest, GuestServer};
     use proto::{ConfigureAnswer, ConfigureRequest, HookAnswer, HookRequest};
 
@@ -37,7 +45,8 @@ mod service {
         tonic::include_proto!("virtax.init");
     }
 
-    const METADATA: (Ipv4Addr, u16) = (Ipv4Addr::new(169, 254, 169, 254), 80);
+    const SERVICE: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
+    const METADATA: (Ipv4Addr, u16) = (SERVICE, 80);
     const METADATA_TRY: Duration = Duration::from_millis(100);
     const METADATA_WITHIN: Duration = Duration::from_secs(3);
 
@@ -57,23 +66,91 @@ mod service {
                 proto::Hook::BeforeCapture => sync().await.map_err(|error| Status::internal(error.to_string()))?,
                 // The machine is not said to run until this answers. The first thing envd does then is to ask the
                 // metadata service who it is by now, and on a network that is not there yet it would wait long.
-                proto::Hook::AfterStartFromPoint | proto::Hook::AfterWake => metadata_answers().await,
+                // Whatever its memory says it may reach by name was its source's, too.
+                proto::Hook::AfterStartFromPoint | proto::Hook::AfterWake => {
+                    if let Some(text) = told(|_| true).await
+                        && let Err(error) = turn(&text)
+                    {
+                        // It reaches less than it may, and never more.
+                        eprintln!("what goes out by the host service is not turned to it: {error}");
+                    }
+                }
             }
             Ok(Response::new(HookAnswer { done: true }))
         }
     }
 
-    async fn metadata_answers() {
+    /// Asks the host service what to turn, until it gives an answer that will do.
+    async fn told(will_do: impl Fn(&str) -> bool) -> Option<String> {
         let began = Instant::now();
         let mut tries = 0;
         while began.elapsed() < METADATA_WITHIN {
             tries += 1;
-            if let Ok(Ok(_)) = timeout(METADATA_TRY, TcpStream::connect(METADATA)).await {
-                println!("the metadata service answered in {} ms, at try {tries}", began.elapsed().as_millis());
-                return;
+            match timeout(METADATA_TRY, ask()).await {
+                Ok(Ok(text)) if will_do(&text) => {
+                    println!("the host service answered in {} ms, at try {tries}", began.elapsed().as_millis());
+                    return Some(text);
+                }
+                // It answers, and not yet with that.
+                Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(_) => {}
             }
         }
-        eprintln!("the metadata service did not answer in {} ms and {tries} tries", began.elapsed().as_millis());
+        eprintln!("the host service did not answer in {} ms and {tries} tries", began.elapsed().as_millis());
+        None
+    }
+
+    async fn ask() -> std::io::Result<String> {
+        let mut stream = TcpStream::connect(METADATA).await?;
+        stream.write_all(b"GET /sandbar/exit HTTP/1.1\r\nHost: sandbar\r\nConnection: close\r\n\r\n").await?;
+        let mut answer = String::new();
+        stream.take(262_144).read_to_string(&mut answer).await?;
+        match answer.split_once("\r\n\r\n") {
+            Some((head, body)) if head.starts_with("HTTP/1.1 200 ") => Ok(body.to_owned()),
+            _ => Err(std::io::Error::other("the host service refused")),
+        }
+    }
+
+    /// Has the kernel turn what the text says, and nothing else.
+    fn turn(text: &str) -> Result<(), Box<dyn Error>> {
+        let turns = Turns::read(text).ok_or("the host service said what cannot be read")?;
+        let kernel = socket_with(AddressFamily::NETLINK, SocketType::RAW, SocketFlags::CLOEXEC, Some(NETFILTER))?;
+        set_socket_timeout(&kernel, Timeout::Recv, Some(Duration::from_secs(1)))?;
+        bind(&kernel, &SocketAddrNetlink::new(0, 0))?;
+        let tell = |said: &[u8], count: u32| -> Result<(), Box<dyn Error>> {
+            sendto(&kernel, said, SendFlags::empty(), &SocketAddrNetlink::new(0, 0))?;
+            let (mut read, mut left) = (vec![0; 65_536], count);
+            while left > 0 {
+                let (length, _) = recv(&kernel, &mut read[..], RecvFlags::empty())?;
+                for (number, error) in say::answers(&read[..length]) {
+                    if error != 0 {
+                        let error = std::io::Error::from_raw_os_error(-error);
+                        return Err(format!("the kernel refused message {number}: {error}").into());
+                    }
+                    left = left.saturating_sub(1);
+                }
+            }
+            Ok(())
+        };
+        if text.is_empty() {
+            // As it is with nearly every sandbox. Taking a table away takes the kernel some milliseconds.
+            if tell(&say::is_there(), 1).is_err() {
+                return Ok(());
+            }
+            let (said, count) = say::replace(None, SERVICE);
+            return tell(&said, count);
+        }
+        let routes = std::fs::read_to_string("/proc/net/route")?;
+        let device = way_out(&routes).ok_or("there is no way out")?;
+        let (said, count) = say::replace(Some((&turns, device)), SERVICE);
+        tell(&said, count)
+    }
+
+    pub async fn turns() -> Result<(), Box<dyn Error>> {
+        let text = std::env::args().nth(2).ok_or("say what to turn")?;
+        turn(&text)?;
+        // The host service goes by the machine's labels, which its worker may learn of a moment from now.
+        told(|known| known == text).await.map(drop).ok_or_else(|| "the host service goes by other rules".into())
     }
 
     async fn sync() -> std::io::Result<()> {
@@ -179,7 +256,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("hold") => service::hold().await,
         Some("listens") => service::listens().await,
         Some("serve") => service::serve().await,
-        _ => Err("usage: sandbar-guest hold | listens PORT | serve SOCKET".into()),
+        Some("turns") => service::turns().await,
+        _ => Err("usage: sandbar-guest hold | listens PORT | serve SOCKET | turns TEXT".into()),
     }
 }
 

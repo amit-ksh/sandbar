@@ -15,12 +15,14 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use sandbar_core::identity::{same, token_hash};
 use sandbar_core::record::{ALIAS, DISK, ENVD, ID, OWNER, TEMPLATE};
-use sandbar_core::{Context, Egress, Keyring, Labels, NetworkConfig, OnTimeout, Record, SandboxId};
+use sandbar_core::{Context, Egress, Exit, Keyring, Labels, NetworkConfig, OnTimeout, Record, SandboxId};
 use tokio::sync::Notify;
 
 use crate::clock;
 use crate::cluster::{Cluster, Fault, Io, Phase, Point, Spawn, To, Vm};
 use crate::envd::{self, Greeting, Metrics};
+use crate::on_virtax::AGENT;
+use crate::process::{self, Command};
 use crate::templates::{SNAPSHOTS, TEMPLATES, matches};
 
 pub const WARM: Duration = Duration::from_secs(10);
@@ -126,6 +128,11 @@ impl Drop for Making {
 
 fn greeting<'a>(record: &'a Record, token: &'a str, env: Option<&'a BTreeMap<String, String>>) -> Greeting<'a> {
     Greeting { token: Some(token), env, user: Some(&record.user), workdir: record.workdir.as_deref() }
+}
+
+/// What a sandbox may reach by name.
+fn names(record: &Record) -> Result<Option<Exit>, Fault> {
+    Exit::plan(&record.network, record.internet).map_err(unfit)
 }
 
 /// What a sandbox's commands have: its template's variables, and its own before those.
@@ -357,8 +364,26 @@ impl Sandboxes {
                 kept.extend(env.into_iter().flatten().map(|(name, value)| (name.clone(), value.clone())));
                 envd::greet(&*self.cluster, vm, greeting(record, &token, Some(&kept)), WARM).await?;
             }
+            if names(record)?.is_some() {
+                self.turn(vm, record).await?;
+            }
         }
         Ok(())
+    }
+
+    /// Has a machine send what it may reach by name to the host service, by what its record says of its network. One
+    /// that starts from a point or wakes sees to it itself, before it is said to run.
+    async fn turn(&self, vm: &str, record: &Record) -> Result<(), Fault> {
+        let token = self.keyring.envd_token(&record.id);
+        let turns = names(record)?.map(|exit| exit.text()).unwrap_or_default();
+        let env = BTreeMap::from([("SANDBAR_TURNS".to_owned(), turns)]);
+        let text = format!("{AGENT} turns \"$SANDBAR_TURNS\"");
+        let command = Command { text: &text, user: "root", workdir: Some("/"), env: &env, token: Some(&token) };
+        match tokio::time::timeout(WARM, process::finish(&*self.cluster, vm, &command)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(fault)) => Err(Fault::Internal(format!("what is allowed by name is not reached: {fault}"))),
+            Err(_) => Err(Fault::Unavailable("what is allowed by name was not turned in time".to_owned())),
+        }
     }
 
     /// A sandbox that does not answer is let go of all the same: it would otherwise never end.
@@ -604,9 +629,13 @@ impl Sandboxes {
             this.labels(&record)?;
             this.cluster.egress(&sandbox.vm.id, &egress).await?;
             sandbox.vm.egress = egress;
-            let put = this.put(&mut sandbox, record).await;
+            let named = names(&sandbox.record)?.is_some() || names(&record)?.is_some();
+            let mut done = this.put(&mut sandbox, record).await;
+            if done.is_ok() && named && sandbox.vm.phase == Phase::Running {
+                done = this.turn(&sandbox.vm.id, &sandbox.record).await;
+            }
             entry.set(Some(sandbox));
-            put
+            done
         })
         .await
     }

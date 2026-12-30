@@ -205,7 +205,7 @@ impl Bench<'_> {
     async fn script(&self, text: &str, context: &Context, told: &[(&str, &str)]) -> Result<String, Fault> {
         let mut env = context.env.clone();
         env.extend(told.iter().map(|(key, value)| (format!("SANDBAR_{key}"), (*value).to_owned())));
-        let command = Command { text, user: "root", workdir: Some("/"), env: &with_path(env) };
+        let command = Command { text, user: "root", workdir: Some("/"), env: &with_path(env), token: None };
         self.run(command, Level::Debug).await
     }
 
@@ -217,7 +217,7 @@ impl Bench<'_> {
         let quoted = text.replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace("$(", "\\$(");
         let env = with_path(context.env.clone());
         let text = format!("printf '%s' \"{quoted}\"");
-        let command = Command { text: &text, user: "root", workdir: Some("/"), env: &env };
+        let command = Command { text: &text, user: "root", workdir: Some("/"), env: &env, token: None };
         self.run(command, Level::Debug).await
     }
 
@@ -233,9 +233,10 @@ impl Bench<'_> {
                 needs(1)?;
                 let user = if arg(1).is_empty() { &context.user } else { arg(1) };
                 let env = with_path(context.env.clone());
-                let command = Command { text: arg(0), user, workdir: context.workdir.as_deref(), env: &env };
+                let command =
+                    Command { text: arg(0), user, workdir: context.workdir.as_deref(), env: &env, token: None };
                 self.run(command, Level::Info).await.map_err(|fault| match fault {
-                    Fault::Invalid(why) => Fault::Invalid(format!("the command failed: {why}")),
+                    Fault::Invalid(why) => Fault::Invalid(format!("failed to run command: command failed: {why}")),
                     fault => fault,
                 })?;
             }
@@ -297,7 +298,8 @@ impl Bench<'_> {
     /// Runs the start command, and waits until the ready command succeeds. The start command runs on.
     pub async fn settle(&self, context: &Context) -> Result<(), Fault> {
         let env = with_path(context.env.clone());
-        let command = |text| Command { text, user: &context.user, workdir: context.workdir.as_deref(), env: &env };
+        let command =
+            |text| Command { text, user: &context.user, workdir: context.workdir.as_deref(), env: &env, token: None };
         let ready = match (&context.ready, &context.start) {
             (Some(ready), _) => ready,
             (None, Some(_)) => READY,

@@ -5,7 +5,7 @@ pub mod identity;
 pub mod record;
 pub mod template;
 
-pub use egress::{Egress, NetworkConfig};
+pub use egress::{Egress, Exit, NetworkConfig};
 pub use identity::{Keyring, SandboxId};
 pub use record::{Labels, OnTimeout, Record};
 pub use template::Context;

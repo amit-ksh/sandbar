@@ -42,17 +42,31 @@ mod worker {
 }
 
 #[cfg(unix)]
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::net::{IpAddr, SocketAddr};
+    use std::sync::Arc;
+
+    use sandbar_core::egress::{HTTP, HTTPS};
+    use sandbar_metadata::exit::{Config, Exits, Speaks, World};
+    use tokio::net::TcpListener;
 
     tracing_subscriber::fmt().with_ansi(false).init();
     let given = |name: &str| std::env::args().find_map(|given| given.strip_prefix(name).map(str::to_owned));
     let listen: IpAddr = given("--listen=").ok_or("no --listen=")?.parse()?;
     let socket = given("--worker=").ok_or("no --worker=")?;
-    let listener = tokio::net::TcpListener::bind((listen, 80)).await?;
+    let config: Config = match given("--config=") {
+        Some(path) => serde_json::from_str(&std::fs::read_to_string(path)?)?,
+        None => Config::default(),
+    };
+    let worker = Arc::new(worker::Worker::at(socket));
+    let exits = Exits::new(Arc::clone(&worker), World::new(&config)?);
+    for (speaks, (_, port)) in [(Speaks::Http, HTTP), (Speaks::Tls, HTTPS)] {
+        tokio::spawn(Arc::clone(&exits).serve(TcpListener::bind((listen, port)).await?, speaks));
+    }
+    let listener = TcpListener::bind((listen, 80)).await?;
     tracing::info!(%listen, "the metadata service answers");
-    let service = sandbar_metadata::router(worker::Worker::at(socket));
+    let service = sandbar_metadata::router(worker);
     axum::serve(listener, service.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }

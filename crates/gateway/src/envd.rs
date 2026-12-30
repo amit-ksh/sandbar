@@ -17,7 +17,7 @@ use crate::cluster::{Cluster, Fault, Io, To};
 
 pub const PORT: u16 = 49_983;
 const VERSION: &str = "x-envd-version";
-const TOKEN: &str = "x-access-token";
+pub const TOKEN: &str = "x-access-token";
 /// Root's, and out of the way of an image's own files.
 const VARIABLES: &str = "/var/lib/sandbar/variables.json";
 /// The most that is read of an answer.
@@ -28,7 +28,9 @@ const BETWEEN_TRIES: Duration = Duration::from_millis(10);
 
 /// Speaks HTTP/1.1 over a connection into a machine.
 pub async fn speak(io: Box<dyn Io>) -> Result<SendRequest<Body>, hyper::Error> {
-    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+    // As E2B's proxy writes them. Names have no case, but there are programs that look for `Host:` as it is.
+    let mut builder = hyper::client::conn::http1::Builder::new();
+    let (sender, connection) = builder.title_case_headers(true).handshake(TokioIo::new(io)).await?;
     tokio::spawn(async move {
         if let Err(error) = connection.with_upgrades().await {
             tracing::debug!(%error, "a connection into a sandbox ended");
@@ -211,4 +213,25 @@ pub async fn metrics(cluster: &dyn Cluster, vm: &str, token: &str) -> Result<Met
         return Err(Fault::Unavailable(format!("envd gave no metrics: {}", answer.status())));
     }
     serde_json::from_slice(&read(answer).await?).map_err(|error| Fault::Internal(format!("envd's metrics: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn headers_are_written_as_programs_look_for_them() {
+        let (ours, mut theirs) = tokio::io::duplex(4_096);
+        let mut sender = speak(Box::new(ours)).await.unwrap();
+        let request = Request::get("/").header(header::HOST, "a.b").header("x-one", "1").body(Body::empty()).unwrap();
+        let answer = tokio::spawn(async move { sender.send_request(request).await.unwrap().status() });
+        let mut read = vec![0; 4_096];
+        let length = theirs.read(&mut read).await.unwrap();
+        let said = String::from_utf8(read[..length].to_vec()).unwrap();
+        assert!(said.contains("\r\nHost: a.b\r\n") && said.contains("\r\nX-One: 1\r\n"), "{said}");
+        theirs.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+        assert_eq!(answer.await.unwrap(), StatusCode::NO_CONTENT);
+    }
 }

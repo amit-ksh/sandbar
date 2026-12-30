@@ -3,9 +3,9 @@
 E2B's sandbox API on your own [virtax](https://virtax.dev) cluster. Code written for E2B's cloud runs unchanged: set
 `E2B_DOMAIN` and `E2B_API_KEY`, and `Sandbox.create()` starts a microVM on your servers.
 
-> **State, 30 December 2026:** made for the virtax hackathon and new. The gateway's tests pass against a cluster in
-> memory. It has not yet run on a real virtax cluster; the CI workflow that does that, with E2B's own SDK tests, is in
-> [`ci.yml`](.github/workflows/ci.yml), and its score will be here.
+Made for the virtax hackathon, in December 2026. On every push, [CI](.github/workflows/ci.yml) installs virtax on
+servers of its own and runs **E2B's own SDK tests, unchanged**, against sandbar on it: **385 of 405 passed** on 30
+December. The 223 tests that also pass without any server are left out of that, as they say nothing of this one.
 
 ## How it works
 
@@ -25,7 +25,7 @@ E2B's sandbox API on your own [virtax](https://virtax.dev) cluster. Code written
 | `pause(mode="filesystem")` | stop, start |
 | `fork(count=n)` | one capture, then n machines from that point |
 | commands, files, public URLs | HTTP over virtax's **tunnel**, so a sandbox needs no route in |
-| `network={...}` | the machine's **egress** rules |
+| `network={...}` | the machine's **egress** rules, and for domains a **host service** |
 
 **There is no database.** All that sandbar knows of a sandbox is in its machine's labels, which the cluster agrees on
 together with the machine. A gateway that is killed and started again lists machines and has every sandbox, deadline
@@ -50,6 +50,14 @@ template is one more point, taken once the start command is ready. Tags are labe
 only just changed. sandbar's guest service listens to virtax's `after-start-from-point` and `after-wake` hooks, and
 answers once the metadata service does. virtax holds the machine back until then.
 
+**Domains are let out by name, on a network that knows addresses.** A sandbox that may reach `example.com` and nothing
+else has every address denied, by virtax, outside the machine. In the machine, sandbar's guest service has the kernel
+turn connections on ports 80 and 443 to a host service, which machines reach whatever their rules say. That reads the
+name from the TLS hello or the request, holds it against the labels of the machine the connection came from, looks the
+name up itself and goes there. What the sandbox could change is a convenience and nothing more: root in it can take the
+turning away, and then reaches nothing at all. The rules are written to nf_tables over netlink, so an image needs no
+program for them.
+
 **Variables outlive memory.** envd has a sandbox's variables in its memory alone. Before a pause or a snapshot that
 leaves the memory out, they are put on the disk, and the next boot is given them back.
 
@@ -58,8 +66,7 @@ same request finds the sandbox it made before, also through a gateway that has r
 
 ## What it does not do
 
-Refused with a 400 that says so, rather than left out in silence: domains in `allowOut`, header rules and egress
-proxies, volumes, a size other than the template's, and AWS's and Google's own sign-ins to a registry (a user name and
+Refused with a 400 that says so, rather than left out in silence: header rules and egress proxies, volumes, a size other than the template's, and AWS's and Google's own sign-ins to a registry (a user name and
 a password do). One gateway serves a cluster at a time. A gateway that restarts in the middle of a template build loses
 the build and keeps its layers.
 
@@ -81,6 +88,9 @@ ci/smoke.sh                          # E2B's released SDK, and how long each ste
 
 `cargo test --workspace` needs no cluster. The gateway's tests run it over real connections against a cluster in
 memory whose stand-in for envd guards its token as envd does.
+
+`ci/turns.sh PATH_OF_sandbar-guest` tries the turning of connections against the kernel it runs on, in network
+namespaces of its own.
 
 `ci/e2b-tests.sh NAME PATHS` runs E2B's own SDK tests, unchanged, against a real cluster.
 

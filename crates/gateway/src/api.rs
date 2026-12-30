@@ -237,7 +237,6 @@ struct NewSandbox {
     metadata: Option<BTreeMap<String, String>>,
     env_vars: Option<BTreeMap<String, String>>,
     paused_retention_seconds: Option<Value>,
-    mcp: Option<Value>,
     iam: Option<Value>,
     volume_mounts: Option<Vec<Value>>,
 }
@@ -253,11 +252,11 @@ fn once(headers: &HeaderMap, body: &Bytes) -> Answer<Option<Once>> {
     Ok(Some(Once { key: key.to_owned(), request: fingerprint(body) }))
 }
 
+/// `mcp` in the body asks nothing of this side: the SDK starts the gateway for it, by a command in the sandbox.
 async fn create(api: &Api, headers: &HeaderMap, body: &Bytes, timeout: u64) -> Answer<Response> {
     let asked: NewSandbox = read(body)?;
     for (name, there) in [
         ("pausedRetentionSeconds", asked.paused_retention_seconds.is_some()),
-        ("mcp", asked.mcp.is_some()),
         ("iam", asked.iam.is_some()),
         ("volumeMounts", asked.volume_mounts.is_some_and(|mounts| !mounts.is_empty())),
     ] {
@@ -407,7 +406,8 @@ async fn list(State(api): Shared, Query(asked): Asked) -> Answer<Response> {
         let state = if sandbox.vm.phase == Phase::Running { "running" } else { "paused" };
         let record = &sandbox.record;
         (states.is_empty() || states.contains(&state))
-            && after.is_none_or(|after| record.started > after)
+            // The time a sandbox says it started at finds that sandbox too.
+            && after.is_none_or(|after| record.started >= after)
             && template.is_none_or(|name| record.template == name || record.alias.as_deref() == Some(name))
     });
     let running = found.iter().filter(|sandbox| sandbox.vm.phase == Phase::Running).count();
@@ -560,6 +560,11 @@ async fn snapshots(State(api): Shared, Query(asked): Asked) -> Answer<Response> 
     let mut found = api.sandboxes.snapshots().await?;
     if let Some(of) = given(&asked, "sandboxID").next() {
         found.retain(|point| told(point, ID) == of);
+    }
+    if let Some(name) = given(&asked, "name").next() {
+        // A snapshot has one name and no other tag than the default one.
+        let name = name.strip_suffix(":default").unwrap_or(name);
+        found.retain(|point| !name.is_empty() && [TEMPLATE, ALIAS].iter().any(|key| told(point, key) == name));
     }
     let (found, next) = page(found, true, &asked, |point| (point.made, told(point, TEMPLATE).to_owned()))?;
     let body = found

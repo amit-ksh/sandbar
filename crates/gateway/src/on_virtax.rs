@@ -13,10 +13,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::future::join_all;
 use sandbar_core::record::{ENDS, ID, OWNER};
-use sandbar_core::{Egress, Labels};
+use sandbar_core::{Egress, Labels, egress};
 use virtax::{
-    Arrival, Bytes, Client, Error, Machine, Missing, Most, Net, Password, RemoveDisks, Rule, Size, TunnelTo,
-    UsesService,
+    Arrival, Bytes, Client, Error, Machine, Missing, Most, Net, Password, Ports, Protocol, RemoveDisks, Rule, Size,
+    TunnelTo, UsesService,
 };
 
 use crate::clock;
@@ -88,9 +88,7 @@ fn on_the_wire(egress: &Egress) -> virtax::Egress {
     match egress {
         Egress::Everything => virtax::Egress::Everything,
         Egress::Nothing => virtax::Egress::Nothing,
-        Egress::Rules(rules) => virtax::Egress::Rules(
-            rules.iter().map(|(allow, to)| if *allow { Rule::allow(to) } else { Rule::deny(to) }).collect(),
-        ),
+        Egress::Rules(rules) => virtax::Egress::Rules(rules.iter().map(rule_on_the_wire).collect()),
     }
 }
 
@@ -98,10 +96,30 @@ fn off_the_wire(egress: &virtax::Egress) -> Egress {
     match egress {
         virtax::Egress::Everything => Egress::Everything,
         virtax::Egress::Nothing => Egress::Nothing,
-        virtax::Egress::Rules(rules) => {
-            Egress::Rules(rules.iter().map(|rule| (rule.action == virtax::Action::Allow, rule.to.clone())).collect())
-        }
+        virtax::Egress::Rules(rules) => Egress::Rules(rules.iter().filter_map(rule_off_the_wire).collect()),
     }
+}
+
+fn rule_on_the_wire(rule: &egress::Rule) -> Rule {
+    let wire = if rule.allow { Rule::allow(&rule.to) } else { Rule::deny(&rule.to) };
+    match rule.only {
+        None => wire,
+        Some((egress::Protocol::Tcp, port)) => wire.protocol(Protocol::Tcp).ports(Ports::One(port)),
+        Some((egress::Protocol::Udp, port)) => wire.protocol(Protocol::Udp).ports(Ports::One(port)),
+    }
+}
+
+/// One that says more than sandbar's own do is taken as all it denies, and as nothing of what it allows.
+fn rule_off_the_wire(rule: &Rule) -> Option<egress::Rule> {
+    let allow = rule.action == virtax::Action::Allow;
+    let only = match (rule.protocol, rule.ports.as_slice()) {
+        (None, []) => None,
+        (Some(Protocol::Tcp), [Ports::One(port)]) => Some((egress::Protocol::Tcp, *port)),
+        (Some(Protocol::Udp), [Ports::One(port)]) => Some((egress::Protocol::Udp, *port)),
+        _ if allow => return None,
+        _ => None,
+    };
+    Some(egress::Rule { allow, to: rule.to.clone(), only })
 }
 
 /// What a machine is made of, before there is the machine.
@@ -402,5 +420,29 @@ impl Cluster for OnVirtax {
             join_all(networks.iter().map(|net| async { self.client.network(&net.id).remove().await.is_ok() })).await;
         swept += gone.into_iter().filter(|gone| *gone).count();
         Ok(swept)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_come_back_as_they_were_sent() {
+        let rule = |allow, to: &str, only| egress::Rule { allow, to: to.to_owned(), only };
+        let rules = Egress::Rules(vec![
+            rule(true, "1.1.1.1/32", None),
+            rule(true, "8.8.8.8/32", Some((egress::Protocol::Udp, 53))),
+            rule(true, "8.8.8.8/32", Some((egress::Protocol::Tcp, 53))),
+            rule(false, "0.0.0.0/0", None),
+        ]);
+        for egress in [Egress::Everything, Egress::Nothing, rules] {
+            assert_eq!(off_the_wire(&on_the_wire(&egress)), egress);
+        }
+        let more = virtax::Egress::Rules(vec![
+            Rule::allow("1.1.1.1/32").ports(Ports::Span(1, 9)),
+            Rule::deny("2.2.2.2/32").protocol(Protocol::Icmp),
+        ]);
+        assert_eq!(off_the_wire(&more), Egress::Rules(vec![rule(false, "2.2.2.2/32", None)]));
     }
 }

@@ -34,6 +34,8 @@ pub const HTTPS: u16 = 8443;
 #[derive(Clone, Debug, Default)]
 pub struct Envd {
     pub token: Option<String>,
+    /// What it was told to turn, each time.
+    pub turns: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub greeted: u32,
     pub user: String,
@@ -414,6 +416,10 @@ async fn shell(envd: &Mutex<Envd>, text: &str, env: &BTreeMap<String, String>) -
         let place =
             format!("{} {} {} {}", of("SANDBAR_FROM"), of("SANDBAR_TO"), of("SANDBAR_OWNER"), of("SANDBAR_MODE"));
         envd.disk.insert(place.trim_end().to_owned(), archive);
+        return (String::new(), 0);
+    }
+    if text.ends_with(" turns \"$SANDBAR_TURNS\"") {
+        envd.lock().unwrap().turns.push(of("SANDBAR_TURNS"));
         return (String::new(), 0);
     }
     match text.split_once(' ') {

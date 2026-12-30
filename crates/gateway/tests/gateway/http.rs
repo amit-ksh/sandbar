@@ -185,6 +185,12 @@ async fn sandboxes_are_listed_in_pages_that_miss_none() {
     assert_eq!(count("metadata=n%3D1").await, 3);
     assert_eq!(count("state=paused").await, 0);
     assert_eq!(count("template=other").await, 0);
+    // What starts a server for MCP is a command of the SDK's.
+    let made = served.made(json!({ "templateID": "base", "mcp": {}, "metadata": { "of": "last" } })).await;
+    let detail = served.api(Method::GET, &format!("/sandboxes/{}", id_of(&made)), Value::Null).await.json();
+    let started = detail["startedAt"].as_str().unwrap();
+    assert_eq!(count(&format!("metadata=of%3Dlast&startedAfter={started}")).await, 1);
+    assert_eq!(count("startedAfter=2100-01-01T00:00:00Z").await, 0);
     for query in ["limit=0", "limit=x", "nextToken=x", "state=lost"] {
         let told = served.api(Method::GET, &format!("/v2/sandboxes?{query}"), Value::Null).await;
         assert_eq!(told.status, StatusCode::BAD_REQUEST, "{query}");
@@ -197,7 +203,8 @@ async fn what_cannot_be_done_is_refused() {
     for body in [
         json!({}),
         json!({ "templateID": "base", "volumeMounts": [{ "name": "a", "path": "/a" }] }),
-        json!({ "templateID": "base", "network": { "allowOut": ["example.com"], "denyOut": ["0.0.0.0/0"] } }),
+        json!({ "templateID": "base", "network": { "allowOut": ["a b"], "denyOut": ["0.0.0.0/0"] } }),
+        json!({ "templateID": "base", "network": { "rules": { "example.com": [] } } }),
         json!({ "templateID": "base", "autoPause": true, "autoPauseMemory": false, "autoResume": { "enabled": true } }),
         json!({ "templateID": "base", "memoryMB": 4096 }),
     ] {
@@ -226,7 +233,12 @@ async fn forks_snapshots_and_metrics() {
     assert_eq!(snapshot.json()["names"], json!(["mine:default"]));
     let listed = served.api(Method::GET, &format!("/snapshots?sandboxID={id}"), Value::Null).await.json();
     assert_eq!(listed.as_array().unwrap().len(), 1);
-    let path = format!("/templates/{}", snapshot.json()["snapshotID"].as_str().unwrap());
+    let snapshot = snapshot.json()["snapshotID"].as_str().unwrap().to_owned();
+    for (name, found) in [("mine", 1), ("mine:default", 1), (&*snapshot, 1), ("mine-too", 0), ("mine:v1", 0)] {
+        let listed = served.api(Method::GET, &format!("/snapshots?name={name}"), Value::Null).await.json();
+        assert_eq!(listed.as_array().unwrap().len(), found, "{name}");
+    }
+    let path = format!("/templates/{snapshot}");
     assert_eq!(served.api(Method::DELETE, &path, Value::Null).await.status, StatusCode::NO_CONTENT);
     assert_eq!(served.api(Method::DELETE, &path, Value::Null).await.status, StatusCode::NOT_FOUND);
 

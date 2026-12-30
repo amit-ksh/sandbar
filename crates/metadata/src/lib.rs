@@ -26,6 +26,8 @@ use sandbar_core::identity::same;
 use sandbar_core::record::{ID, Labels, TEMPLATE, TOKEN_HASH};
 use sha2::Sha256;
 
+pub mod exit;
+
 const TTL: &str = "x-metadata-token-ttl-seconds";
 const TOKEN: &str = "x-metadata-token";
 const LONGEST_TTL: u64 = 21_600;
@@ -51,13 +53,17 @@ pub trait WhoIs: Send + Sync + 'static {
 }
 
 struct Service<W> {
-    worker: W,
+    worker: Arc<W>,
     key: [u8; 32],
 }
 
-pub fn router<W: WhoIs>(worker: W) -> Router {
+pub fn router<W: WhoIs>(worker: Arc<W>) -> Router {
     let service = Arc::new(Service { worker, key: rand::random() });
-    Router::new().route("/latest/api/token", put(session::<W>)).route("/", get(facts::<W>)).with_state(service)
+    Router::new()
+        .route("/latest/api/token", put(session::<W>))
+        .route("/", get(facts::<W>))
+        .route("/sandbar/exit", get(way_out::<W>))
+        .with_state(service)
 }
 
 impl<W: WhoIs> Service<W> {
@@ -142,6 +148,24 @@ async fn facts<W: WhoIs>(
     ([(header::CACHE_CONTROL, "no-store")], Json(facts)).into_response()
 }
 
+/// What the sandbox is to turn to the exit; see `sandbar_core::egress::Exit`. It takes no session: it tells a machine
+/// what its own rules are, and those it finds out by trying.
+async fn way_out<W: WhoIs>(
+    State(service): State<Arc<Service<W>>>,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+) -> Response {
+    let caller = match service.caller(from).await {
+        Ok(caller) => caller,
+        Err(refused) => return refused,
+    };
+    match exit::of(&caller) {
+        Ok(exit) => {
+            ([(header::CACHE_CONTROL, "no-store")], exit.map(|exit| exit.text()).unwrap_or_default()).into_response()
+        }
+        Err(why) => (StatusCode::INTERNAL_SERVER_ERROR, why).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -175,10 +199,11 @@ mod tests {
                 (TOKEN_HASH.to_owned(), format!("hash-of-{name}")),
             ]),
         };
-        router(Worker(HashMap::from([
-            (IpAddr::from(SOURCE), machine("source")),
-            (IpAddr::from(FORK), machine("fork")),
-        ])))
+        let mut fork = machine("fork");
+        let network = r#"{"allowOut":["example.com"],"denyOut":["0.0.0.0/0"]}"#;
+        fork.labels.insert("sandbar.network.00".to_owned(), network.to_owned());
+        let machines = [(IpAddr::from(SOURCE), machine("source")), (IpAddr::from(FORK), fork)];
+        router(Arc::new(Worker(HashMap::from(machines))))
     }
 
     async fn ask(service: &Router, from: [u8; 4], request: axum::http::request::Builder) -> (StatusCode, String) {
@@ -226,10 +251,21 @@ mod tests {
             let request = Request::get("/").header("X-metadata-token", token);
             assert_eq!(ask(&service, SOURCE, request).await.0, StatusCode::UNAUTHORIZED, "{token}");
         }
-        let keeps = Service { worker: Worker(HashMap::new()), key: [1; 32] };
+        let keeps = Service { worker: Arc::new(Worker(HashMap::new())), key: [1; 32] };
         let token = keeps.sign("mch_a", 100);
         assert!(keeps.holds(&token, "mch_a", 99));
         assert!(!keeps.holds(&token, "mch_a", 100));
+    }
+
+    #[tokio::test]
+    async fn a_machine_is_told_what_to_turn() {
+        let service = service();
+        let asking = || Request::get("/sandbar/exit");
+        assert_eq!(ask(&service, SOURCE, asking()).await, (StatusCode::OK, String::new()));
+        let (status, text) = ask(&service, FORK, asking()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("name example.com\nturned 0.0.0.0/0\n"), "{text}");
+        assert_eq!(ask(&service, [10, 64, 0, 7], asking()).await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

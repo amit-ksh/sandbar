@@ -108,7 +108,7 @@ async fn a_build_that_fails_says_where_and_leaves_what_was_there() {
         state => panic!("{state:?}"),
     };
     let (step_, why) = failed(of(&[run("one"), run("exit 3")])).await;
-    assert_eq!((step_.as_str(), why.as_str()), ("2", "the command failed: exit status 3"));
+    assert_eq!((step_.as_str(), why.as_str()), ("2", "failed to run command: command failed: exit status 3"));
     assert_eq!(failed(of(&[step("HEALTHCHECK", &[])])).await.0, "1");
     assert_eq!(failed(of(&[step("COPY", &["a", "b"])])).await.0, "1");
     assert_eq!(failed(of(&[step("USER", &["a b"])])).await.0, "1");

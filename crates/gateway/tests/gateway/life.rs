@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
+use sandbar_core::egress::Rule;
 use sandbar_core::{Egress, NetworkConfig, OnTimeout, Record};
 use sandbar_gateway::clock;
 use sandbar_gateway::cluster::{Fault, Phase};
@@ -37,7 +38,7 @@ async fn a_fork_does_not_answer_to_the_token_it_woke_with() {
     let mut tokens = HashSet::from([cluster.envd_of(source.record.id.as_str()).token]);
     for fork in &forks {
         let fork = fork.as_ref().unwrap();
-        assert_eq!(fork.vm.egress, Egress::Rules(vec![(false, "8.8.8.8/32".to_owned())]));
+        assert_eq!(fork.vm.egress, Egress::Rules(vec![Rule { allow: false, to: "8.8.8.8/32".to_owned(), only: None }]));
         assert!(tokens.insert(cluster.envd_of(fork.record.id.as_str()).token), "two have one token");
     }
     assert_eq!(tokens.len(), 13);
@@ -157,6 +158,33 @@ async fn a_gateway_that_starts_again_takes_all_over() {
     assert_eq!(after.get(&asleep).unwrap().vm.phase, Phase::Asleep);
     assert_eq!(after.keyring().envd_token(&kept.id), before.keyring().envd_token(&kept.id));
     until("the one that is due is gone", || cluster.machine_of(due.as_str()).is_none()).await;
+}
+
+#[tokio::test]
+async fn a_sandbox_is_told_when_what_it_may_reach_by_name_changes() {
+    let (cluster, sandboxes) = ready().await;
+    let network = |allow: &[&str]| NetworkConfig {
+        allow_out: Some(allow.iter().map(|text| (*text).to_owned()).collect()),
+        deny_out: Some(vec!["0.0.0.0/0".to_owned()]),
+        ..NetworkConfig::default()
+    };
+    let named = New { network: network(&["example.com"]), on_timeout: OnTimeout::PauseFilesystem, ..new() };
+    let id = sandboxes.create(named).await.unwrap().record.id;
+    let turns = || cluster.envd_of(id.as_str()).turns;
+    // It starts from a point, and then the program in it asks the host service itself.
+    assert!(turns().is_empty());
+    sandboxes.set_network(&id, network(&["example.com", "1.1.1.1"]), None).await.unwrap();
+    sandboxes.set_network(&id, network(&["1.1.1.1"]), None).await.unwrap();
+    // No names before and none after: it has nothing to be told.
+    sandboxes.set_network(&id, network(&["1.1.1.2"]), None).await.unwrap();
+    let ports = "port 80 3080\nport 443 3443\n";
+    let first = format!("name example.com\ndirect 1.1.1.1/32\nturned 0.0.0.0/0\n{ports}");
+    assert_eq!(turns(), [first, String::new()]);
+    // One that boots again has forgotten.
+    sandboxes.set_network(&id, network(&["example.com"]), None).await.unwrap();
+    sandboxes.pause(&id, false).await.unwrap();
+    sandboxes.connect(&id, 60_000).await.unwrap();
+    assert_eq!(turns().last().unwrap(), &format!("name example.com\nturned 0.0.0.0/0\n{ports}"));
 }
 
 #[tokio::test]

@@ -153,6 +153,7 @@ impl Record {
         fn told<T>(labels: &Labels, key: &'static str, read: impl FnOnce(&str) -> Option<T>) -> Result<T, Unreadable> {
             labels.get(key).and_then(|value| read(value)).ok_or(Unreadable(key))
         }
+        let (network, internet) = network(labels)?;
         Ok(Self {
             id: told(labels, ID, |text| text.parse().ok())?,
             template: told(labels, TEMPLATE, |text| Some(text.to_owned()))?,
@@ -165,13 +166,18 @@ impl Record {
             request: labels.get(REQUEST).cloned(),
             user: told(labels, USER, |text| Some(text.to_owned()))?,
             workdir: labels.get(WORKDIR).cloned(),
-            network: get_json(labels, NETWORK)?,
-            internet: labels.get(INTERNET).and_then(|text| text.parse().ok()),
+            network,
+            internet,
             envd: told(labels, ENVD, |text| Some(text.to_owned()))?,
             disk_mb: told(labels, DISK, |text| text.parse().ok())?,
             metadata: get_json(labels, METADATA)?,
         })
     }
+}
+
+/// What a machine's labels say of its network: all of a record that sandbar's host service has to know.
+pub fn network(labels: &Labels) -> Result<(NetworkConfig, Option<bool>), Unreadable> {
+    Ok((get_json(labels, NETWORK)?, labels.get(INTERNET).and_then(|text| text.parse().ok())))
 }
 
 /// Writes a value as one JSON text over as many labels as it takes: `PREFIX00`, `PREFIX01` and on.

@@ -1424,9 +1424,12 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "hmac",
+ "httparse",
  "hyper-util",
  "rand",
+ "rustls",
  "sandbar-core",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",

@@ -10,8 +10,11 @@ publish.workspace = true
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 hmac = "0.12"
+httparse = "1"
 rand = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 sandbar-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tokio.workspace = true
@@ -25,6 +28,7 @@ tracing-subscriber.workspace = true
 virtax-cluster-proto.workspace = true
 
 [dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]
