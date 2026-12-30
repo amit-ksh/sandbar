@@ -11,13 +11,15 @@
 #[cfg_attr(not(unix), allow(dead_code))]
 mod account;
 #[cfg_attr(not(unix), allow(dead_code))]
+mod ports;
+#[cfg_attr(not(unix), allow(dead_code))]
 mod turn;
 
 #[cfg(unix)]
 mod service {
     use std::error::Error;
     use std::fs::OpenOptions;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
     use std::path::{Path, PathBuf};
@@ -35,8 +37,8 @@ mod service {
     use tokio_stream::wrappers::UnixListenerStream;
     use tonic::{Request, Response, Status};
 
-    use crate::account;
     use crate::turn::{Turns, say, way_out};
+    use crate::{account, ports};
     use proto::guest_server::{Guest, GuestServer};
     use proto::{ConfigureAnswer, ConfigureRequest, HookAnswer, HookRequest};
 
@@ -64,19 +66,37 @@ mod service {
                 // A point holds the page cache, so a sandbox that keeps its memory loses nothing. One made from the
                 // point's disk alone does, unless what was written has reached the disk.
                 proto::Hook::BeforeCapture => sync().await.map_err(|error| Status::internal(error.to_string()))?,
-                // The machine is not said to run until this answers. The first thing envd does then is to ask the
-                // metadata service who it is by now, and on a network that is not there yet it would wait long.
-                // Whatever its memory says it may reach by name was its source's, too.
-                proto::Hook::AfterStartFromPoint | proto::Hook::AfterWake => {
-                    if let Some(text) = told(|_| true).await
-                        && let Err(error) = turn(&text)
-                    {
-                        // It reaches less than it may, and never more.
-                        eprintln!("what goes out by the host service is not turned to it: {error}");
+                proto::Hook::AfterStartFromPoint => {
+                    if let Err(error) = leave_from_other_ports() {
+                        eprintln!("connections leave from the ports its source's would: {error}");
                     }
+                    learn().await;
                 }
+                proto::Hook::AfterWake => learn().await,
             }
             Ok(Response::new(HookAnswer { done: true }))
+        }
+    }
+
+    /// The machine is not said to run until this is done. The first thing envd does then is to ask the metadata service
+    /// who it is by now, and on a network that is not there yet it would wait long. Whatever its memory says it may reach
+    /// by name was its source's, too.
+    async fn learn() {
+        if let Some(text) = told(|_| true).await
+            && let Err(error) = turn(&text)
+        {
+            // It reaches less than it may, and never more.
+            eprintln!("what goes out by the host service is not turned to it: {error}");
+        }
+    }
+
+    fn leave_from_other_ports() -> std::io::Result<()> {
+        // init has had the kernel draw its random numbers anew by now, so no two copies read the same.
+        let mut random = [0; 2];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        match ports::moved(&std::fs::read_to_string(ports::RANGE)?, u16::from_ne_bytes(random)) {
+            Some(range) => std::fs::write(ports::RANGE, range),
+            None => Ok(()),
         }
     }
 

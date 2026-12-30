@@ -1,4 +1,4 @@
-"""Many sandboxes at once, and then as many as the server has room for.
+"""Sandboxes one after another, many at once, and then as many as the server has room for.
 
 ci/smoke.sh ci/many.py
 """
@@ -11,6 +11,7 @@ import uuid
 from e2b import AsyncSandbox, SandboxQuery
 from e2b.exceptions import ServiceBusyException
 
+ONE_BY_ONE = 8
 AT_ONCE = 20
 # Far more than there is room for: it ends a run on a server that never says that it is full.
 MOST = 400
@@ -34,6 +35,23 @@ async def all_at_once(name, calls):
 async def works(sandbox):
     said = await sandbox.commands.run(f"echo {sandbox.sandbox_id}")
     assert said.stdout == f"{sandbox.sandbox_id}\n", said
+
+
+async def one_by_one():
+    """A new sandbox soon has the address of one that is gone. Were it to leave from its ports too, whoever it connects to
+    could take it for the old one, and turn it away."""
+    connect = "import socket; print(*socket.create_connection(('169.254.169.254', 80), 5).getsockname())"
+    left = []
+    for _ in range(ONE_BY_ONE):
+        sandbox = await AsyncSandbox.create("base", timeout=60)
+        said = await sandbox.commands.run(f'python3 -c "{connect}"')
+        left.append(tuple(said.stdout.split()))
+        await sandbox.kill()
+    addresses = {address for address, _ in left}
+    print(f"{ONE_BY_ONE} one after another had {len(addresses)} addresses, and left from {len(set(left))} places\n")
+    assert len(addresses) < ONE_BY_ONE, "no address came again, so this shows nothing"
+    # Two may draw the same port once in thousands of runs.
+    assert len(set(left)) >= ONE_BY_ONE - 1, left
 
 
 async def at_once():
@@ -98,6 +116,7 @@ async def until_full():
 
 
 async def main():
+    await one_by_one()
     await at_once()
     await until_full()
 
