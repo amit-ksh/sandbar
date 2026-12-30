@@ -62,7 +62,7 @@ without any server are left out of the count, as they say nothing of this one. S
 tests are those of the sandbox, the API and the templates; not those of volumes and secrets, which sandbar does not
 have.
 
-**What if the gateway is killed?** [`ci/crash.py`](ci/crash.py) does that with `kill -9`, 17 times on every push, and
+**What if the gateway is killed?** [`ci/crash.py`](ci/crash.py) does that with `kill -9`, 22 times on every push, and
 then uses the sandboxes through the same objects as before:
 
 - *While it rests.* Those that ran go on, with their commands and their tokens. Those that slept wake with their memory.
@@ -75,19 +75,19 @@ then uses the sandboxes through the same objects as before:
 
 **How long does a call take?** As E2B's released SDK sees it, on GitHub's free runners. Those are virtual machines with
 4 CPUs, so every sandbox is one inside another. "One" is one call at a time: the lowest and the highest median of nine
-runs of [`ci/smoke.py`](ci/smoke.py), each on a cluster of its own. "20 at once" is two runs of
+runs of [`ci/smoke.py`](ci/smoke.py), each on a cluster of its own. "20 at once" is three runs of
 [`ci/many.py`](ci/many.py): the time until the last of the 20 is done.
 
 | ms | one | 20 at once |
 | - | -: | -: |
 | `Sandbox.create()` | 174 to 235 | 2353 to 3045 |
 | the first command | 79 to 113 | 685 to 1018 |
-| the next one | 13 to 59 | 104 to 189 |
+| the next one | 13 to 59 | 104 to 200 |
 | `pause()`, with its memory | 173 to 2727 | 4704 to 5142 |
 | `connect()`, which wakes it | 156 to 193 | 2306 to 2770 |
-| `kill()` | 101 to 129 | 510 to 652 |
+| `kill()` | 101 to 129 | 503 to 652 |
 | `fork(count=4)` | 575 to 1172 | |
-| `fork(count=20)` | 2667 to 3861 | |
+| `fork(count=20)` | 2667 to 7248 | |
 
 The slow `pause()` is of one of the nine servers, on which one fork took 12 s as well; both write memory to its disk. On
 the other eight the median was at most 606 ms.

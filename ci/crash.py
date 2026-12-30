@@ -38,12 +38,19 @@ http.server.HTTPServer(("", 8000), Handler).serve_forever()
 """
 
 
+def has_ended(pid):
+    try:
+        state = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        # It may also go between the opening of the file and the reading.
+        return True
+    return state in "ZX"
+
+
 def kill_gateway():
     pid = int((WORK / "gateway.pid").read_text())
     os.kill(pid, signal.SIGKILL)
-    while pathlib.Path(f"/proc/{pid}/stat").exists():
-        if pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
-            break
+    while not has_ended(pid):
         time.sleep(0.001)
 
 
@@ -283,7 +290,7 @@ async def while_it_changes(what, after_ms):
 async def main():
     await at_rest()
     print(f"\nKilled while it makes {AT_ONCE} sandboxes, each asked for with a key of its own")
-    for after_ms in (20, 80, 150, 200, 250, 350, 600, 900):
+    for after_ms in (20, 80, 130, 150, 170, 190, 200, 210, 230, 250, 350, 600, 900):
         await while_it_makes(after_ms)
     print("\nKilled while it changes one")
     for what in ("pause", "wake"):
