@@ -155,6 +155,13 @@ template is one more point, taken once the start command is ready. Tags are labe
 only just changed. sandbar's guest service listens to virtax's `after-start-from-point` and `after-wake` hooks, and
 answers once the metadata service does. virtax holds the machine back until then.
 
+**A copy leaves from ports of its own.** Linux picks the port a connection leaves from by a secret it draws as it boots,
+and machines started from one point share it. So a sandbox with the address of one just killed left from the very port
+that one did, its clock no further on. A far end that still remembered the old connection took the new one for something
+late, and turned it away until the clock had caught up. Of 208 sandboxes made one after another, each connecting once to
+the same place, 86 waited a second or more. The guest service now moves the lowest port by a random amount after every
+start from a point, and of 293 it was one. A range the template chose itself stays.
+
 **Domains are let out by name, on a network that knows addresses.** A sandbox that may reach `example.com` and nothing
 else has every address denied, by virtax, outside the machine. In the machine, sandbar's guest service has the kernel
 turn connections on ports 80 and 443 to a host service, which machines reach whatever their rules say. That reads the
