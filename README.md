@@ -4,8 +4,23 @@ E2B's sandbox API on your own [virtax](https://virtax.dev) cluster. Code written
 `E2B_DOMAIN` and `E2B_API_KEY`, and `Sandbox.create()` starts a microVM on your servers.
 
 Made for the virtax hackathon, in December 2026. On every push, [CI](.github/workflows/ci.yml) installs virtax on
-servers of its own and runs **E2B's own SDK tests, unchanged**, against sandbar on it: **385 of 405 passed** on 30
-December. The 223 tests that also pass without any server are left out of that, as they say nothing of this one.
+servers of its own and runs **E2B's own SDK tests, unchanged**, against sandbar on it: **403 of 405 pass**. The two that
+do not are one feature, in the sync and the async SDK: headers put into a sandbox's outgoing HTTPS requests. The 223
+tests that also pass without any server are left out of the count, as they say nothing of this one. The tests are those
+of the sandbox, the API, the templates; not those of volumes and secrets, which sandbar does not have.
+
+How long a call takes, as E2B's released SDK sees it. These are the medians of five runs of `ci/smoke.py`, each on a
+cluster of its own, on GitHub's free runners. Those are virtual machines, so every sandbox is one inside another.
+
+| | ms |
+| - | -: |
+| `Sandbox.create()` | 177 to 234 |
+| the first command | 78 to 117 |
+| the next one | 15 to 54 |
+| `pause()`, with its memory | 182 to 574 |
+| `connect()`, which wakes it | 150 to 230 |
+| `fork(count=4)` | 600 to 1103 |
+| `kill()` | 112 to 137 |
 
 ## How it works
 
@@ -95,7 +110,8 @@ memory whose stand-in for envd guards its token as envd does.
 `ci/turns.sh PATH_OF_sandbar-guest` tries the turning of connections against the kernel it runs on, in network
 namespaces of its own.
 
-`ci/e2b-tests.sh NAME PATHS` runs E2B's own SDK tests, unchanged, against a real cluster.
+`ci/e2b-tests.sh NAME PATHS` runs E2B's own SDK tests, unchanged, against a real cluster. Those that passed are in
+[`ci/passing.txt`](ci/passing.txt), and CI fails when one of them does not any more.
 
 ## What was made during the hackathon
 

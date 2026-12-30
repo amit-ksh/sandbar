@@ -258,15 +258,23 @@ impl Templates {
     async fn build(&self, job: &Job, recipe: &Recipe) -> Result<(), Failed> {
         let began = Instant::now();
         let (names, parent) = self.plan(job, recipe).await.map_err(at(BASE))?;
-        let kept = self.deepest(recipe, &names).await.map_err(at(BASE))?;
         let labels = Labels::from([
             (OWNER.to_owned(), BUILDER.to_owned()),
             (ID.to_owned(), job.id.clone()),
             // One whose gateway ended is removed by then.
             (ENDS.to_owned(), (clock::now() + 2 * millis(LONGEST)).to_string()),
         ]);
-        let started = self.machine(job, recipe, kept, parent, &labels).await.map_err(at(BASE))?;
-        let vm = started.vm.clone();
+        let mut tries = 0;
+        let started = loop {
+            let kept = self.deepest(recipe, &names).await.map_err(at(BASE))?;
+            let on_a_layer = kept.is_some();
+            match self.machine(job, recipe, kept, parent.clone(), &labels).await {
+                // Another build made the layer anew just now, and the one that was found has gone.
+                Err(Fault::Missing(_)) if on_a_layer && tries < 3 => tries += 1,
+                made => break made.map_err(at(BASE))?,
+            }
+        };
+        let (vm, done) = (started.vm.clone(), started.done);
         let work = self.work(job, recipe, &names, started);
         let result = match tokio::time::timeout(LONGEST, work).await {
             Ok(result) => result,
@@ -276,8 +284,9 @@ impl Templates {
             tracing::warn!(machine = vm.id, %error, "a template's builder is left for the sweep");
         }
         if result.is_ok() {
-            let message = format!("Built {}:{} in {} ms", job.name, job.tags.join(","), began.elapsed().as_millis());
-            job.log.say(FINALIZE, Level::Info, &message);
+            let (steps, ms) = (recipe.steps.len(), began.elapsed().as_millis());
+            job.log.say(FINALIZE, Level::Info, &format!("Built {}:{} in {ms} ms", job.name, job.tags.join(",")));
+            tracing::info!(build = job.id, name = job.name, steps, cached = done, ms, "built");
         }
         result
     }
@@ -340,11 +349,12 @@ impl Templates {
         };
         let began = Instant::now();
         let (vm, done, context, within) = if let Some((point, done)) = kept {
+            let vm = self.cluster.spawn(from(&point, false)).await?;
             for (step, number) in recipe.steps.iter().take(done).zip(1..) {
                 job.log.say(&format!("{number}"), Level::Info, &format!("CACHED {step}"));
             }
             self.mark(&point).await;
-            (self.cluster.spawn(from(&point, false)).await?, done, Context::get(&point.labels).map_err(unfit)?, WARM)
+            (vm, done, Context::get(&point.labels).map_err(unfit)?, WARM)
         } else if let Some(parent) = parent {
             // It boots, so that it has the size it is given, and the parent's start command does not run in it twice.
             say(format!("FROM template {}", told(&parent, ALIAS)));
@@ -467,7 +477,18 @@ impl Templates {
             (USED.to_owned(), clock::now().to_string()),
         ]);
         context.put(&mut labels).map_err(unfit)?;
-        self.cluster.capture(&vm.id, &labels).await.map(drop)
+        let made = self.cluster.capture(&vm.id, &labels).await?;
+        // A build that leaves out the layers there are makes them again. The memory and the disk in the one before are of
+        // no more use, and would take the pool's room until the sweep.
+        for point in self.kind(LAYERS).await? {
+            if told(&point, LAYER) == name
+                && point.id != made
+                && let Err(error) = self.cluster.forget(&point.id).await
+            {
+                tracing::debug!(point = point.id, %error, "a layer that was replaced is left for the sweep");
+            }
+        }
+        Ok(())
     }
 
     /// Notes that a layer was of use, so that the sweep leaves it.

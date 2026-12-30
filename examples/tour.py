@@ -71,16 +71,23 @@ def memory():
 
 def templates():
     print("\nA template is built twice")
-    template = (
-        Template()
-        .from_image("ubuntu:22.04")
-        .run_cmd("apt-get update -q && apt-get install -qy cowsay", user="root")
-        .set_envs({"PATH": "/usr/games:/usr/bin:/bin"})
-    )
+
+    def build(**how):
+        # A new one each time: the SDK notes `skip_cache` in the template it is given, and it stays there.
+        template = (
+            Template()
+            .from_image("ubuntu:22.04")
+            .run_cmd("apt-get update -q && apt-get install -qy cowsay", user="root")
+            .set_envs({"PATH": "/usr/games:/usr/bin:/bin"})
+        )
+        Template.build(template, "tour", cpu_count=1, memory_mb=1024, **how)
+
     with step("from nothing"):
-        Template.build(template, "tour", cpu_count=1, memory_mb=1024, skip_cache=True)
+        build(skip_cache=True)
     with step("again"):
-        Template.build(template, "tour", cpu_count=1, memory_mb=1024)
+        began = time.perf_counter()
+        build()
+        assert time.perf_counter() - began < 8, "nothing came from the cache"
     sandbox = Sandbox.create("tour", timeout=60)
     try:
         print(sandbox.commands.run("cowsay a layer is a snapshot").stdout)

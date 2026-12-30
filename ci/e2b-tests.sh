@@ -33,7 +33,7 @@ else
   . "$work/client.env"
 fi
 # How long one takes is E2B's to say, in each test and in pytest.ini. Nothing is left out here and nothing run twice.
-uv run --no-sync pytest "$@" -n "${WORKERS:-4}" --junitxml="$results/$name.xml" -q -ra --tb=short
+uv run --no-sync pytest "$@" -n "${WORKERS:-4}" --junitxml="$results/$name.xml" -q -ra --tb=short --durations=5
 code=$?
 # 1 is that a test failed, which is what the score is for. Anything else is that they did not run.
 [ "$code" -le 1 ]

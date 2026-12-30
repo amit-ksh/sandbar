@@ -61,7 +61,7 @@ def main():
 
     passed = {name for name, (state, _) in tests.items() if state == "passed"}
     if asked.write:
-        asked.write.write_text("".join(f"{name}\n" for name in sorted(passed)), encoding="utf-8")
+        asked.write.write_text("".join(f"{name}\n" for name in sorted(passed)), encoding="utf-8", newline="\n")
     if asked.expect and asked.expect.exists():
         lost = sorted(set(asked.expect.read_text(encoding="utf-8").split("\n")) - passed - {""})
         if lost:

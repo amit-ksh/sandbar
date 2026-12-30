@@ -93,10 +93,20 @@ async fn a_build_goes_on_from_the_last_layer_it_shares() {
     let afresh = Recipe { force: true, ..of(&steps) };
     assert_eq!((cached(&build(&templates, "mine", afresh).await), cluster.booted()), (0, 2));
 
-    // Those that came to be twice are of no use to anybody.
-    let before = cluster.points_of("layer").len();
-    assert_eq!(templates.sweep().await.unwrap(), before - 3);
+    // The image, and the slow step after each of the two before it. One that is made again takes the other's place.
+    assert_eq!(cluster.points_of("layer").len(), 3);
+    assert_eq!(templates.sweep().await.unwrap(), 0);
     assert_eq!(cached(&build(&templates, "mine", of(&steps)).await), 3);
+}
+
+#[tokio::test]
+async fn a_build_whose_layer_is_replaced_meanwhile_takes_the_new_one() {
+    let cluster = Arc::new(Fake::default());
+    let templates = builder(&cluster);
+    build(&templates, "mine", of(&[run("slow")])).await;
+    cluster.breaks("the point");
+    assert_eq!(cached(&build(&templates, "mine", of(&[run("slow")])).await), 1);
+    assert_eq!(cluster.booted(), 1);
 }
 
 #[tokio::test]
