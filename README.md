@@ -18,7 +18,8 @@ E2B's sandbox API on your own [virtax](https://virtax.dev) cluster. Code written
 
 | E2B | virtax |
 | - | - |
-| template, snapshot | a **point** with envd already running in it |
+| template, snapshot | a **point** with envd, and the template's own server, already running in it |
+| a cached layer of `Template.build()` | a point too |
 | `Sandbox.create()` | a machine from the point, on a copy of its disk and a network of its own |
 | `pause()`, `connect()` | **hibernate**, **wake** |
 | `pause(mode="filesystem")` | stop, start |
@@ -39,14 +40,28 @@ reach the fork.
 **Any image is a template.** envd and the program that looks after it are a virtax guest service. The worker puts them
 into the machine, so the image needs nothing of E2B or sandbar in it.
 
+**A build's cache is made of running machines.** `Template.build()` runs its steps in a machine, through envd. After
+steps that took a while a point is taken of the machine, named by a hash of the image, the size and every step so far.
+The next build that starts the same way goes on from the last such point, with the memory it had: neither the steps nor
+the boot run again. Points share what they have in common, so a layer costs what its steps changed. The finished
+template is one more point, taken once the start command is ready. Tags are labels on it.
+
+**A machine runs when its identity can be asked for.** What a fork asks first is who it is by now, and its network has
+only just changed. sandbar's guest service listens to virtax's `after-start-from-point` and `after-wake` hooks, and
+answers once the metadata service does. virtax holds the machine back until then.
+
+**Variables outlive memory.** envd has a sandbox's variables in its memory alone. Before a pause or a snapshot that
+leaves the memory out, they are put on the disk, and the next boot is given them back.
+
 **A request sent twice makes one sandbox.** With an `Idempotency-Key`, the sandbox's id is derived from the key. The
 same request finds the sandbox it made before, also through a gateway that has restarted since.
 
 ## What it does not do
 
 Refused with a 400 that says so, rather than left out in silence: domains in `allowOut`, header rules and egress
-proxies, volumes, and a size other than the template's. Building templates through the SDK is not there yet: use
-`sandbard template`. One gateway serves a cluster at a time.
+proxies, volumes, a size other than the template's, and AWS's and Google's own sign-ins to a registry (a user name and
+a password do). One gateway serves a cluster at a time. A gateway that restarts in the middle of a template build loses
+the build and keeps its layers.
 
 ## Run it
 

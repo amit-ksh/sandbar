@@ -144,6 +144,15 @@ async fn a_template_is_kept_once_its_server_is_up() {
 }
 
 #[tokio::test]
+async fn a_sandbox_is_made_though_its_template_is_built_again_meanwhile() {
+    let (cluster, sandboxes) = ready().await;
+    cluster.breaks("the point");
+    assert!(sandboxes.create(new()).await.is_ok());
+    let missing = New { template: "none".to_owned(), ..new() };
+    assert!(matches!(sandboxes.create(missing).await, Err(Fault::Missing(_))));
+}
+
+#[tokio::test]
 async fn a_tag_is_on_one_build_and_a_build_without_a_tag_goes() {
     let cluster = Arc::new(Fake::default());
     let templates = builder(&cluster);

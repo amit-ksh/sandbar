@@ -169,6 +169,13 @@ impl Cluster for Fake {
 
     async fn spawn(&self, spawn: Spawn) -> Result<Vm, Fault> {
         self.check("spawn")?;
+        if self.check("the point").is_err() {
+            // Another build takes its place between the look for it and this.
+            let mut state = self.state();
+            let (mut point, envd) = state.points.remove(&spawn.point).unwrap();
+            point.id = format!("{}_again", point.id);
+            state.points.insert(point.id.clone(), (point, envd));
+        }
         let (point, envd) = {
             let state = self.state();
             state.points.get(&spawn.point).cloned().ok_or_else(|| Fault::Missing("no such point".to_owned()))?

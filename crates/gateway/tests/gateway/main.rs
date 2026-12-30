@@ -8,6 +8,7 @@ mod life;
 mod templates;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,7 +39,7 @@ pub const SIZE: Size = Size { cpus: 2, memory_mb: 512, disk_mb: 10_240 };
 
 /// Files go to a directory of each test's own.
 pub fn builder(cluster: &Arc<Fake>) -> Arc<Templates> {
-    Templates::new(cluster.clone(), Files::new(std::env::temp_dir().join(format!("sandbar-{}", build_id()))))
+    Templates::new(cluster.clone(), Files::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join(build_id())))
 }
 
 pub fn recipe() -> Recipe {

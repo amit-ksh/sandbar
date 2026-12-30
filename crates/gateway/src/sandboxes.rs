@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use sandbar_core::identity::{same, token_hash};
@@ -126,6 +126,13 @@ impl Drop for Making {
 
 fn greeting<'a>(record: &'a Record, token: &'a str, env: Option<&'a BTreeMap<String, String>>) -> Greeting<'a> {
     Greeting { token: Some(token), env, user: Some(&record.user), workdir: record.workdir.as_deref() }
+}
+
+/// What a sandbox's commands have: its template's variables, and its own before those.
+fn variables(source: &Point, new: &New) -> Result<BTreeMap<String, String>, Fault> {
+    let mut env = Context::get(&source.labels).map_err(unfit)?.env;
+    env.extend(new.env.clone());
+    Ok(env)
 }
 
 fn no_sandbox(id: &SandboxId) -> Fault {
@@ -369,8 +376,9 @@ impl Sandboxes {
         record: Record,
         env: Option<&BTreeMap<String, String>>,
     ) -> Result<Sandbox, Fault> {
-        let cold = spawn.cold;
+        let (cold, began) = (spawn.cold, Instant::now());
         let vm = self.cluster.spawn(spawn).await?;
+        let spawned = began.elapsed();
         if let Err(fault) = self.introduce(&vm.id, &record, env, cold).await {
             if let Err(error) = self.cluster.destroy(&vm.id).await {
                 tracing::warn!(id = %record.id, %error, "a sandbox that did not start is left");
@@ -379,6 +387,8 @@ impl Sandboxes {
             }
             return Err(fault);
         }
+        let greeted = began.elapsed().saturating_sub(spawned);
+        tracing::info!(id = %record.id, machine_ms = spawned.as_millis(), envd_ms = greeted.as_millis(), cold, "started");
         let sandbox = Sandbox { vm, record };
         self.keep(sandbox.clone());
         Ok(sandbox)
@@ -387,56 +397,67 @@ impl Sandboxes {
     pub async fn create(self: &Arc<Self>, new: New) -> Result<Sandbox, Fault> {
         let this = Arc::clone(self);
         to_the_end(async move {
-            let egress = Egress::plan(&new.network, new.internet).map_err(unfit)?;
             // A request sent again finds its sandbox even when the template has gone meanwhile.
             let source = this.source(&new.template).await;
-            let context = match &source {
-                Ok(point) => Context::get(&point.labels).map_err(unfit)?,
-                Err(_) => Context::default(),
-            };
-            let mut env = context.env;
-            env.extend(new.env);
             let id = new.once.as_ref().map_or_else(SandboxId::random, |once| this.keyring.id_for(&once.key));
             let _making = match &new.once {
-                Some(once) => match this.made_before(&id, once, &env).await? {
-                    Made::Before(sandbox) => return Ok(*sandbox),
-                    Made::Not(making) => Some(making),
-                },
+                Some(once) => {
+                    let env = source.as_ref().map_or_else(|_| Ok(new.env.clone()), |point| variables(point, &new))?;
+                    match this.made_before(&id, once, &env).await? {
+                        Made::Before(sandbox) => return Ok(*sandbox),
+                        Made::Not(making) => Some(making),
+                    }
+                }
                 None => None,
             };
             let source = source?;
-            if new.cpus.is_some_and(|cpus| cpus != source.cpus)
-                || new.memory_mb.is_some_and(|memory| memory != source.memory_mb)
-            {
-                return Err(Fault::Invalid(format!(
-                    "template '{}' has a fixed size of {} CPUs and {} MB",
-                    new.template, source.cpus, source.memory_mb
-                )));
+            let was = source.id.clone();
+            match this.make(&new, id.clone(), source).await {
+                // A template that was built again just now has its next build in place before the one before goes.
+                Err(Fault::Missing(why)) => match this.source(&new.template).await? {
+                    now if now.id == was => Err(Fault::Missing(why)),
+                    now => this.make(&new, id, now).await,
+                },
+                made => made,
             }
-            let started = clock::now();
-            let record = Record {
-                id,
-                template: told(&source, TEMPLATE).to_owned(),
-                alias: source.labels.get(ALIAS).cloned(),
-                started,
-                ends: started.saturating_add(new.timeout),
-                on_timeout: new.on_timeout,
-                auto_resume: new.auto_resume,
-                timeout: new.timeout,
-                request: new.once.map(|once| once.request),
-                network: new.network,
-                internet: new.internet,
-                envd: told(&source, ENVD).to_owned(),
-                disk_mb: told(&source, DISK).parse().unwrap_or(0),
-                user: context.user,
-                workdir: context.workdir,
-                metadata: new.metadata,
-            };
-            let labels = this.labels(&record)?;
-            let cold = source.labels.contains_key(COLD_START);
-            this.start(Spawn { point: source.id, cold, size: None, labels, egress }, record, Some(&env)).await
         })
         .await
+    }
+
+    async fn make(&self, new: &New, id: SandboxId, source: Point) -> Result<Sandbox, Fault> {
+        let egress = Egress::plan(&new.network, new.internet).map_err(unfit)?;
+        if new.cpus.is_some_and(|cpus| cpus != source.cpus)
+            || new.memory_mb.is_some_and(|memory| memory != source.memory_mb)
+        {
+            return Err(Fault::Invalid(format!(
+                "template '{}' has a fixed size of {} CPUs and {} MB",
+                new.template, source.cpus, source.memory_mb
+            )));
+        }
+        let context = Context::get(&source.labels).map_err(unfit)?;
+        let started = clock::now();
+        let record = Record {
+            id,
+            template: told(&source, TEMPLATE).to_owned(),
+            alias: source.labels.get(ALIAS).cloned(),
+            started,
+            ends: started.saturating_add(new.timeout),
+            on_timeout: new.on_timeout,
+            auto_resume: new.auto_resume,
+            timeout: new.timeout,
+            request: new.once.as_ref().map(|once| once.request.clone()),
+            network: new.network.clone(),
+            internet: new.internet,
+            envd: told(&source, ENVD).to_owned(),
+            disk_mb: told(&source, DISK).parse().unwrap_or(0),
+            user: context.user,
+            workdir: context.workdir,
+            metadata: new.metadata.clone(),
+        };
+        let labels = self.labels(&record)?;
+        let env = variables(&source, new)?;
+        let cold = source.labels.contains_key(COLD_START);
+        self.start(Spawn { point: source.id, cold, size: None, labels, egress }, record, Some(&env)).await
     }
 
     async fn made_before(

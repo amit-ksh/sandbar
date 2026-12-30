@@ -99,8 +99,23 @@ jobs:
           path: results
           if-no-files-found: ignore
 
+  # Many of E2B's tests answer themselves. Those pass here too, and are not counted.
+  nowhere:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: >
+          WORKERS=16 ci/e2b-tests.sh nowhere tests/sync/api_sync tests/async/api_async tests/sync/sandbox_sync
+          tests/async/sandbox_async tests/sync/template_sync tests/async/template_async
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-nowhere
+          path: results
+
   score:
-    needs: virtax
+    needs: [virtax, nowhere]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
